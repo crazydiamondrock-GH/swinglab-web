@@ -104,6 +104,8 @@ th:first-child,td:first-child{text-align:left}
   <div class="pad">
     <div id="compare-hint" class="mute" style="display:none;margin-bottom:10px">比較する動画を2本選んでください。<button id="btn-compare-go" class="primary" disabled style="margin-left:8px">比較する</button></div>
     <div class="list" id="swing-list"></div>
+    <div class="row" style="margin-top:18px"><button id="btn-export-all" class="grow">すべて書き出す</button><label class="filebtn grow" style="background:var(--panel);border:1px solid var(--line);border-radius:12px;min-height:44px;padding:0 14px">読み込む<input type="file" id="bundle-input"></label></div>
+    <p class="mute" style="margin-top:6px">書き出したファイル（.swinglab）には動画・局面・線・骨格データが入っています。AirDropやiCloud DriveでパソコンやiPhoneに送り、同じURLのこのアプリの「読み込む」から開けます。</p>
     <p class="mute" id="storage-note" style="margin-top:18px">動画と解析結果はこのブラウザの中だけに保存されます。外部には送信しません。</p>
   </div>
 </section>
@@ -147,7 +149,7 @@ th:first-child,td:first-child{text-align:left}
 
 <!-- 分析 -->
 <section class="view" id="v-analysis">
-  <header><button class="back" data-back>‹ 一覧</button><h1 id="an-title">分析</h1><button id="btn-delete" aria-label="削除">削除</button></header>
+  <header><button class="back" data-back>‹ 一覧</button><h1 id="an-title">分析</h1><button id="btn-export-one" aria-label="このスイングを書き出す">書き出し</button><button id="btn-delete" aria-label="削除">削除</button></header>
   <div class="stage" id="an-stage"><video id="an-video" playsinline muted preload="auto"></video><canvas id="an-canvas"></canvas></div>
   <div class="bar">
     <button id="an-prev" aria-label="1コマ戻る">◀︎</button>
