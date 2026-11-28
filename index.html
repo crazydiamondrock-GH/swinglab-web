@@ -79,6 +79,13 @@ th:first-child,td:first-child{text-align:left}
 .toast{position:fixed;left:50%;bottom:calc(24px + env(safe-area-inset-bottom));transform:translateX(-50%);background:#2b3f31;padding:10px 16px;border-radius:12px;display:none;z-index:30;max-width:90vw}
 .filebtn{position:relative;overflow:hidden;display:inline-flex;align-items:center;justify-content:center}
 .filebtn input{position:absolute;inset:0;opacity:0;cursor:pointer}
+.recbtn{width:76px;height:76px;min-height:76px;border-radius:50%;border:4px solid var(--ink);background:var(--bad);padding:0;margin:0 auto;display:block}
+.recbtn.on{border-radius:18px;width:64px;height:64px;min-height:64px;margin:6px auto;background:var(--bad)}
+.rec-count{position:absolute;inset:0;display:none;align-items:center;justify-content:center;font-size:120px;font-weight:700;color:var(--flag);text-shadow:0 2px 12px rgba(0,0,0,.7);pointer-events:none;font-variant-numeric:tabular-nums}
+.rec-badge{position:absolute;right:8px;bottom:8px;background:rgba(0,0,0,.6);border-radius:8px;padding:2px 10px;font-size:14px;font-weight:700;display:none;font-variant-numeric:tabular-nums}
+.rec-badge i{display:inline-block;width:10px;height:10px;border-radius:50%;background:var(--bad);margin-right:6px}
+.seg.s4{grid-template-columns:repeat(4,minmax(0,1fr))}
+.seg.s3{grid-template-columns:repeat(3,minmax(0,1fr))}
 @media (prefers-reduced-motion:reduce){.prog i{transition:none}}
 </style>
 </head>
@@ -88,12 +95,28 @@ th:first-child,td:first-child{text-align:left}
 <section class="view show" id="v-home">
   <header><h1>SwingLab</h1>
     <button id="btn-compare-mode">比較</button>
+    <button id="btn-record">● 撮影</button>
     <label class="filebtn primary" style="border-radius:12px;min-height:44px;padding:0 14px;background:var(--flag);color:#1b1a0c;font-weight:700">＋ 動画<input type="file" id="file-input" accept="video/*"></label>
   </header>
   <div class="pad">
     <div id="compare-hint" class="mute" style="display:none;margin-bottom:10px">比較する動画を2本選んでください。<button id="btn-compare-go" class="primary" disabled style="margin-left:8px">比較する</button></div>
     <div class="list" id="swing-list"></div>
     <p class="mute" id="storage-note" style="margin-top:18px">動画と解析結果はこのブラウザの中だけに保存されます。外部には送信しません。</p>
+  </div>
+</section>
+
+<!-- 撮影 -->
+<section class="view" id="v-record">
+  <header><button class="back" data-back>‹ 戻る</button><h1>撮影</h1></header>
+  <div class="stage" id="rec-stage"><video id="rec-video" playsinline muted autoplay></video><canvas id="rec-canvas"></canvas><div class="rec-count" id="rec-count"></div><div class="rec-badge" id="rec-badge"><i></i><span id="rec-elapsed">0.0秒</span></div></div>
+  <div class="pad">
+    <div class="mute" id="rec-info" style="text-align:center">カメラを準備しています…</div>
+    <div style="margin:12px 0"><button class="recbtn" id="btn-rec-go" aria-label="撮影開始"></button></div>
+    <div class="field"><label>セルフタイマー</label><div class="seg s4" data-seg="rtimer"><button data-v="0">なし</button><button data-v="3">3秒</button><button data-v="5" class="on">5秒</button><button data-v="10">10秒</button></div></div>
+    <div class="field"><label>自動で止める</label><div class="seg s4" data-seg="rlen"><button data-v="5">5秒</button><button data-v="8" class="on">8秒</button><button data-v="12">12秒</button><button data-v="0">手動</button></div></div>
+    <div class="field"><label>コマ数（カメラが対応していれば）</label><div class="seg" data-seg="rfps"><button data-v="60" class="on">60コマ/秒</button><button data-v="30">30コマ/秒</button></div></div>
+    <div class="field"><label>ガイド線</label><div class="seg s3" data-seg="rguide"><button data-v="dtl" class="on">後方</button><button data-v="faceOn">正面</button><button data-v="none">なし</button></div></div>
+    <p class="mute">三脚で固定し、頭から足先まで全身がガイドの枠に入るように置いてください。撮影中は画面が消えません。ボールを打つ前に録画が始まるよう、タイマーの秒数を選んでください。スロー撮影（120/240コマ）はこの画面ではできないので、標準カメラで撮って「＋ 動画」から取り込んでください。</p>
   </div>
 </section>
 
@@ -106,6 +129,7 @@ th:first-child,td:first-child{text-align:left}
       <div class="row"><span class="time" style="width:4.5em">開始</span><input type="range" id="trim-start" min="0" max="1" step="0.01" value="0" class="grow"><span class="time" id="trim-start-l">0.00秒</span></div>
       <div class="row"><span class="time" style="width:4.5em">終了</span><input type="range" id="trim-end" min="0" max="1" step="0.01" value="1" class="grow"><span class="time" id="trim-end-l">0.00秒</span></div>
     </div>
+    <div id="imp-saverow" style="display:none;margin:8px 0"><button id="btn-save-photos" style="width:100%">撮った動画を写真に保存（共有）</button></div>
     <div class="field"><label for="imp-title">タイトル</label><input type="text" id="imp-title"></div>
     <div class="field"><label>利き手</label><div class="seg" data-seg="hand"><button data-v="right" class="on">右打ち</button><button data-v="left">左打ち</button></div></div>
     <div class="field"><label>撮影方向</label><div class="seg" data-seg="angle"><button data-v="dtl" class="on">後方（飛球線後ろ）</button><button data-v="faceOn">正面</button></div></div>
