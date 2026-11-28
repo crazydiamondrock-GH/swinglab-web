@@ -83,8 +83,11 @@ th:first-child,td:first-child{text-align:left}
 .recbtn.on{border-radius:18px;width:64px;height:64px;min-height:64px;margin:6px auto;background:var(--bad)}
 .rec-count{position:absolute;inset:0;display:none;align-items:center;justify-content:center;font-size:120px;font-weight:700;color:var(--flag);text-shadow:0 2px 12px rgba(0,0,0,.7);pointer-events:none;font-variant-numeric:tabular-nums}
 .rec-badge{position:absolute;right:8px;bottom:8px;background:rgba(0,0,0,.6);border-radius:8px;padding:2px 10px;font-size:14px;font-weight:700;display:none;font-variant-numeric:tabular-nums}
+.rec-meter{display:inline-block;width:48px;height:6px;background:rgba(255,255,255,.2);border-radius:3px;margin-left:8px;vertical-align:middle;overflow:hidden}
+.rec-meter b{display:block;height:100%;width:0;background:var(--good)}
 .rec-badge i{display:inline-block;width:10px;height:10px;border-radius:50%;background:var(--bad);margin-right:6px}
 .seg.s4{grid-template-columns:repeat(4,minmax(0,1fr))}
+.seg.s4 button{padding:0 4px;white-space:nowrap}
 .seg.s3{grid-template-columns:repeat(3,minmax(0,1fr))}
 @media (prefers-reduced-motion:reduce){.prog i{transition:none}}
 </style>
@@ -110,15 +113,16 @@ th:first-child,td:first-child{text-align:left}
 <!-- 撮影 -->
 <section class="view" id="v-record">
   <header><button class="back" data-back>‹ 戻る</button><h1>撮影</h1></header>
-  <div class="stage" id="rec-stage"><video id="rec-video" playsinline muted autoplay></video><canvas id="rec-canvas"></canvas><div class="rec-count" id="rec-count"></div><div class="rec-badge" id="rec-badge"><i></i><span id="rec-elapsed">0.0秒</span></div></div>
+  <div class="stage" id="rec-stage"><video id="rec-video" playsinline muted autoplay></video><canvas id="rec-canvas"></canvas><div class="rec-count" id="rec-count"></div><div class="rec-badge" id="rec-badge"><i></i><span id="rec-elapsed">0.0秒</span><span class="rec-meter" id="rec-meter" hidden><b></b></span></div></div>
   <div class="pad">
     <div class="mute" id="rec-info" style="text-align:center">カメラを準備しています…</div>
     <div style="margin:12px 0"><button class="recbtn" id="btn-rec-go" aria-label="撮影開始"></button></div>
-    <div class="field"><label>セルフタイマー</label><div class="seg s4" data-seg="rtimer"><button data-v="0">なし</button><button data-v="3">3秒</button><button data-v="5" class="on">5秒</button><button data-v="10">10秒</button></div></div>
-    <div class="field"><label>自動で止める</label><div class="seg s4" data-seg="rlen"><button data-v="5">5秒</button><button data-v="8" class="on">8秒</button><button data-v="12">12秒</button><button data-v="0">手動</button></div></div>
+    <div class="field"><label>録画の始め方</label><div class="seg s4" data-seg="rstart"><button data-v="pose" class="on">構えたら</button><button data-v="0">すぐ</button><button data-v="5">5秒後</button><button data-v="10">10秒後</button></div></div>
+    <div class="field"><label>録画の止め方</label><div class="seg s4" data-seg="rstop"><button data-v="sound" class="on">打球音</button><button data-v="5">5秒</button><button data-v="8">8秒</button><button data-v="0">手動</button></div></div>
+    <div class="field" id="rsens-field"><label>打球音の感度（周りの打球音で止まるときは「低」）</label><div class="seg s3" data-seg="rsens"><button data-v="0.12">高</button><button data-v="0.25" class="on">中</button><button data-v="0.45">低</button></div></div>
     <div class="field"><label>コマ数（カメラが対応していれば）</label><div class="seg" data-seg="rfps"><button data-v="60" class="on">60コマ/秒</button><button data-v="30">30コマ/秒</button></div></div>
     <div class="field"><label>ガイド線</label><div class="seg s3" data-seg="rguide"><button data-v="dtl" class="on">後方</button><button data-v="faceOn">正面</button><button data-v="none">なし</button></div></div>
-    <p class="mute">三脚で固定し、頭から足先まで全身がガイドの枠に入るように置いてください。撮影中は画面が消えません。ボールを打つ前に録画が始まるよう、タイマーの秒数を選んでください。スロー撮影（120/240コマ）はこの画面ではできないので、標準カメラで撮って「＋ 動画」から取り込んでください。</p>
+    <p class="mute">三脚で固定し、頭から足先まで全身がガイドの枠に入るように置いてください。撮影中は画面が消えません。「構えたら」は、ボタンを押したあと打席でアドレスして約1秒止まると録画が始まります。「打球音」は、インパクトの音を拾ってから2.5秒後に止まり、スイング部分を自動で切り出します（音がしないときは15秒で止まります）。スロー撮影（120/240コマ）はこの画面ではできないので、標準カメラで撮って「＋ 動画」から取り込んでください。</p>
   </div>
 </section>
 
