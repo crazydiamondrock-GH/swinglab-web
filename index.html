@@ -19,6 +19,7 @@ button,select,input{font:inherit;color:inherit}
 button{background:var(--panel);border:1px solid var(--line);border-radius:12px;min-height:44px;padding:0 14px;cursor:pointer}
 button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--flag);outline-offset:2px}
 button.on{background:var(--flag);color:#1b1a0c;border-color:var(--flag);font-weight:700}
+button.danger{background:var(--bad);color:#1f0b08;border:0;font-weight:700}
 button.primary{background:var(--flag);color:#1b1a0c;border:0;font-weight:700}
 button:disabled{opacity:.4}
 select,input[type=text]{background:var(--panel);border:1px solid var(--line);border-radius:10px;min-height:44px;padding:0 10px;font-size:16px;width:100%}
@@ -35,6 +36,7 @@ header .back{padding:0 12px}
 .list{display:grid;gap:10px}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:12px;display:flex;gap:12px;align-items:center}
 .card .t{font-weight:700}
+.card .del{flex:none;color:var(--bad);font-size:14px;padding:0 12px}
 .card input[type=checkbox]{width:24px;height:24px;accent-color:var(--flag)}
 .empty{border:1px dashed var(--line);border-radius:16px;padding:28px 18px;text-align:center}
 .empty svg{width:140px;height:140px;display:block;margin:0 auto 10px}

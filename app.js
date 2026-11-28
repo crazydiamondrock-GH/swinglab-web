@@ -422,7 +422,7 @@ function sheet(title, sub, buttons) {
   $('#sheet-title').textContent = title; $('#sheet-sub').textContent = sub || '';
   const g = $('#sheet-grid'); g.innerHTML = '';
   for (const b of buttons) { const el = document.createElement('button'); el.textContent = b.label; if (b.cls) el.className = b.cls; el.onclick = () => { closeSheet(); b.fn(); }; g.appendChild(el); }
-  $('#sheet').classList.add('show');
+  $('#toast').style.display = 'none'; $('#sheet').classList.add('show');
 }
 function closeSheet() { $('#sheet').classList.remove('show'); }
 $('#sheet-close').onclick = closeSheet;
@@ -447,7 +447,7 @@ async function goHome() {
   if (!list.length) {
     el.innerHTML = `<div class="empty"><svg viewBox="0 0 140 140" aria-hidden="true"><ellipse cx="70" cy="122" rx="46" ry="8" fill="#1d3124"/><line x1="70" y1="120" x2="70" y2="28" stroke="#eef3ea" stroke-width="3"/><path d="M70 28 L108 40 L70 54 Z" fill="#f5d33c"/><circle cx="38" cy="116" r="6" fill="#eef3ea"/></svg><b>まだスイングがありません</b><p class="mute">右上の「＋ 動画」から、写真に保存したスイング動画を選んでください。</p></div>`;
   } else {
-    el.innerHTML = list.map(r => `<div class="card" data-id="${esc(r.id)}">${compareMode ? `<input type="checkbox" ${picked.includes(r.id) ? 'checked' : ''} aria-label="比較に選ぶ">` : ''}${r.thumb ? `<img src="${esc(r.thumb)}" alt="" style="width:56px;height:56px;object-fit:cover;border-radius:10px">` : ''}<div class="grow"><div class="t">${esc(r.title)}</div><div class="mute">${esc(new Date(r.createdAt).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }))} · ${r.hand === 'right' ? '右打ち' : '左打ち'} · ${r.angle === 'dtl' ? '後方' : '正面'}${tempo(r) ? ` · テンポ ${tempo(r).ratio.toFixed(1)}:1` : ''}</div></div><span class="mute">›</span></div>`).join('');
+    el.innerHTML = list.map(r => `<div class="card" data-id="${esc(r.id)}">${compareMode ? `<input type="checkbox" ${picked.includes(r.id) ? 'checked' : ''} aria-label="比較に選ぶ">` : ''}${r.thumb ? `<img src="${esc(r.thumb)}" alt="" style="width:56px;height:56px;object-fit:cover;border-radius:10px">` : ''}<div class="grow"><div class="t">${esc(r.title)}</div><div class="mute">${esc(new Date(r.createdAt).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }))} · ${r.hand === 'right' ? '右打ち' : '左打ち'} · ${r.angle === 'dtl' ? '後方' : '正面'}${tempo(r) ? ` · テンポ ${tempo(r).ratio.toFixed(1)}:1` : ''}</div></div>${compareMode ? '' : `<button class="del" data-del="${esc(r.id)}" aria-label="削除">削除</button>`}</div>`).join('');
   }
   $('#compare-hint').style.display = compareMode ? 'block' : 'none';
   $('#btn-compare-mode').classList.toggle('on', compareMode);
@@ -455,6 +455,14 @@ async function goHome() {
   if (!Store.persistent) $('#storage-note').textContent = 'この表示環境では保存ができないため、ページを閉じると解析結果は消えます。動画と解析結果は外部には送信しません。';
 }
 $('#swing-list').addEventListener('click', async e => {
+  const del = e.target.closest('[data-del]');
+  if (del) {
+    const id = del.dataset.del; const rec = (await Store.all()).find(r => r.id === id);
+    sheet(`「${rec ? rec.title : 'このスイング'}」を削除しますか？`, '取り込んだ動画と解析結果が消えます。元に戻せません。写真アプリの元の動画は消えません。', [
+      { label: '削除する', cls: 'danger', fn: async () => { await Store.remove(id); goHome(); toast('削除しました'); } },
+    ]);
+    return;
+  }
   const card = e.target.closest('.card'); if (!card) return; const id = card.dataset.id;
   if (compareMode) {
     picked = picked.includes(id) ? picked.filter(x => x !== id) : [...picked, id].slice(-2);
@@ -605,8 +613,8 @@ function renderMetrics() {
     + s.secs.map(([t, items]) => `<h3>${esc(t)}</h3>` + items.map(itemHTML).join('')).join('')
     + `<p class="mute" style="margin-top:16px">数値はカメラの位置や服装で変わる2Dの見かけの値です。同じ条件で撮った過去の自分との比較に向いています。</p>`;
 }
-$('#btn-delete').onclick = () => sheet('このスイングを削除しますか？', '動画と解析結果が消えます。元に戻せません。', [
-  { label: '削除する', cls: 'primary', fn: async () => { await Store.remove(A.rec.id); leaveCurrent(); goHome(); toast('削除しました'); } },
+$('#btn-delete').onclick = () => sheet('このスイングを削除しますか？', '取り込んだ動画と解析結果が消えます。元に戻せません。写真アプリの元の動画は消えません。', [
+  { label: '削除する', cls: 'danger', fn: async () => { await Store.remove(A.rec.id); leaveCurrent(); goHome(); toast('削除しました'); } },
 ]);
 
 // 描画ツール
