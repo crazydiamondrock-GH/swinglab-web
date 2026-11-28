@@ -413,6 +413,78 @@ function drawTrail(c, rec, idx, W, H) {
   for (let i = from; i <= idx; i++) { const h = handPoint(rec.frames[i].p); if (!h) continue; if (!on) { c.moveTo(h[0] * W, h[1] * H); on = true; } else c.lineTo(h[0] * W, h[1] * H); }
   c.stroke(); c.restore();
 }
+// ---------- アドレスの補助線（シャフトプレーン・肩のライン・体の基準線） ----------
+// ボール（クラブヘッド）位置は姿勢推定では取れないので、手と足の位置から初期位置を推定し、指でドラッグして合わせる
+function addressGeo(rec) {
+  const ai = rec.phases.address ?? 0; const f = rec.frames[ai]; if (!f) return null;
+  const g = geo(f, rec.w, rec.h); const P = j => g.pt(j);
+  const hip = g.hip(), sh = g.sh(), head = g.head(), torso = g.torso();
+  const hp = handPoint(f.p); const hand = hp ? [hp[0] * rec.w, hp[1] * rec.h] : null;
+  if (!hip || !sh || !torso) return null;
+  // 体の向き（手が腰より画面の右なら +1）
+  const dir = hand ? Math.sign(hand[0] - hip[0]) || 1 : 1;
+  const ankles = [P('leftAnkle'), P('rightAnkle')].filter(Boolean);
+  const ground = ankles.length ? Math.max(...ankles.map(a => a[1])) + torso * 0.05 : hip[1] + torso * 1.6;
+  const toe = ankles.length ? (dir > 0 ? Math.max(...ankles.map(a => a[0])) : Math.min(...ankles.map(a => a[0]))) + dir * torso * 0.18 : null;
+  return { hip, sh, head, torso, hand, dir, ground, toe };
+}
+function ballPoint(rec) {
+  if (rec.ball) return [rec.ball[0] * rec.w, rec.ball[1] * rec.h];
+  const a = addressGeo(rec); if (!a || !a.hand) return null;
+  // シャフトが地面と約 55° で手からボールへ下りると仮定した初期位置
+  const dy = Math.max(a.ground - a.hand[1], a.torso * 0.3);
+  return [a.hand[0] + a.dir * dy / Math.tan(55 * Math.PI / 180), a.ground];
+}
+// p0 から p1 の方向へ、画面の端まで伸ばした点
+function rayToEdge(p0, p1, w, h) {
+  const dx = p1[0] - p0[0], dy = p1[1] - p0[1]; let t = Infinity;
+  if (dx > 0) t = Math.min(t, (w - p0[0]) / dx);
+  if (dx < 0) t = Math.min(t, -p0[0] / dx);
+  if (dy > 0) t = Math.min(t, (h - p0[1]) / dy);
+  if (dy < 0) t = Math.min(t, -p0[1] / dy);
+  if (!isFinite(t)) t = 1;
+  return [p0[0] + dx * t, p0[1] + dy * t];
+}
+const groundAngle = (b, p) => Math.atan2(Math.abs(b[1] - p[1]), Math.abs(p[0] - b[0])) * 180 / Math.PI;
+function drawPlane(c, rec, W, H) {
+  const a = addressGeo(rec), b = ballPoint(rec); if (!a || !b) return;
+  const sx = W / rec.w, sy = H / rec.h, S = q => [q[0] * sx, q[1] * sy];
+  c.save(); c.lineWidth = 2.5; c.strokeStyle = '#f5d33c'; c.lineCap = 'round';
+  const lines = [];
+  // ラベルは2本の線の外側に置く（シャフト線は地面側、肩の線は上側）
+  if (a.hand) lines.push(['シャフト', a.hand, 0.35, true]);
+  lines.push(['肩', a.sh, 0.9, false]);
+  for (const [name, p, at, outerLow] of lines) {
+    const end = rayToEdge(b, p, rec.w, rec.h);
+    c.beginPath(); c.moveTo(...S(b)); c.lineTo(...S(end)); c.stroke();
+    const m = S([b[0] + (p[0] - b[0]) * at, b[1] + (p[1] - b[1]) * at]);
+    const toRight = outerLow ? a.dir > 0 : a.dir < 0; // 体の向きに応じて左右を入れ替える
+    label(c, `${name} ${Math.round(groundAngle(b, p))}°`, m[0] + (toRight ? 8 : -8), m[1] + (outerLow ? 22 : 0), !toRight);
+  }
+  // ボール位置のつまみ（ドラッグで移動）
+  const bp = S(b); c.fillStyle = '#f5d33c'; c.strokeStyle = '#1b1a0c'; c.lineWidth = 2;
+  c.beginPath(); c.arc(bp[0], bp[1], 9, 0, Math.PI * 2); c.fill(); c.stroke();
+  if (!rec.ball) { c.font = '700 13px system-ui,sans-serif'; c.textAlign = 'center'; c.lineWidth = 3; c.strokeStyle = 'rgba(0,0,0,.75)'; c.strokeText('ボールの位置へドラッグ', bp[0], bp[1] + 28); c.fillStyle = '#fff'; c.fillText('ボールの位置へドラッグ', bp[0], bp[1] + 28); }
+  c.restore();
+}
+function drawBodyLines(c, rec, W, H) {
+  const a = addressGeo(rec); if (!a) return;
+  const sx = W / rec.w, sy = H / rec.h;
+  c.save(); c.lineWidth = 2; c.strokeStyle = '#5ec8f2';
+  const r = a.torso * 0.24;
+  const top = (a.head ? a.head[1] - r : a.sh[1] - a.torso * 0.5) - a.torso * 0.15, bottom = a.ground;
+  const vline = x => { c.beginPath(); c.moveTo(x * sx, top * sy); c.lineTo(x * sx, bottom * sy); c.stroke(); };
+  // 腰の後ろ（お尻のライン）
+  const back = a.hip[0] - a.dir * a.torso * 0.28; vline(back);
+  // つま先のライン
+  if (a.toe != null) vline(a.toe);
+  // 頭の位置と高さ
+  if (a.head) {
+    c.beginPath(); c.ellipse(a.head[0] * sx, a.head[1] * sy, r * sx, r * sy, 0, 0, Math.PI * 2); c.stroke();
+    const y = (a.head[1] - r) * sy; c.beginPath(); c.moveTo((back - a.dir * a.torso * 0.15) * sx, y); c.lineTo((a.head[0] + a.dir * a.torso * 0.6) * sx, y); c.stroke();
+  }
+  c.restore();
+}
 function drawGuide(c, rec, W, H) {
   const ai = rec.phases.address; if (ai == null) return; const p = rec.frames[ai].p;
   const g = geo(rec.frames[ai], 1, 1); const hip = g.hip(), sh = g.sh(), hd = g.head();
@@ -421,8 +493,8 @@ function drawGuide(c, rec, W, H) {
   if (hd && hip && sh) { const r = Math.hypot((sh[0] - hip[0]) * W, (sh[1] - hip[1]) * H) * 0.22; c.beginPath(); c.arc(hd[0] * W, hd[1] * H, r, 0, Math.PI * 2); c.stroke(); }
   c.restore(); void p;
 }
-function label(c, text, x, y) {
-  c.save(); c.font = '700 14px system-ui,sans-serif'; const w = c.measureText(text).width + 12;
+function label(c, text, x, y, alignRight = false) {
+  c.save(); c.font = '700 14px system-ui,sans-serif'; const w = c.measureText(text).width + 12; if (alignRight) x -= w;
   c.fillStyle = 'rgba(0,0,0,.7)'; c.fillRect(x, y - 20, w, 22); c.fillStyle = '#f5d33c'; c.fillText(text, x + 6, y - 4); c.restore();
 }
 function drawShapes(c, shapes, W, H, rec) {
@@ -883,10 +955,11 @@ $('#btn-analyze').onclick = async () => {
 };
 
 // ---------- 分析 ----------
-const A = { rec: null, idx: 0, tool: 'none', draft: null, layers: { skel: true, trail: true, guide: true }, tab: 'summary', raf: 0 };
+const A = { rec: null, idx: 0, tool: 'none', draft: null, layers: { skel: true, trail: true, guide: false, plane: true, body: true }, tab: 'summary', raf: 0 };
 async function openAnalysis(rec) {
   await ensureFixed(rec);
   leaveCurrent(); freeURLs(); A.rec = rec; A.idx = rec.phases.address ?? 0; A.draft = null; setTool('none');
+  A.layers.plane = rec.angle === 'dtl'; $$('#an-layers [data-layer]').forEach(b => b.classList.toggle('on', !!A.layers[b.dataset.layer]));
   show('v-analysis'); $('#an-title').textContent = rec.title;
   const v = $('#an-video'); const blob = await Store.video(rec.id);
   if (!blob) { toast('動画が見つかりません'); goHome(); return; }
@@ -910,6 +983,8 @@ function drawAnalysis() {
   const rec = A.rec; if (!rec) return; const { c, W, H } = prepCanvas($('#an-canvas'));
   const f = rec.frames[A.idx];
   if (A.layers.guide) drawGuide(c, rec, W, H);
+  if (A.layers.body) drawBodyLines(c, rec, W, H);
+  if (A.layers.plane) drawPlane(c, rec, W, H);
   if (A.layers.trail) drawTrail(c, rec, A.idx, W, H);
   if (A.layers.skel) drawSkeleton(c, f.p, W, H);
   const d = A.draft && A.draft.preview ? { ...A.draft, pts: [...A.draft.pts, A.draft.preview] } : A.draft;
@@ -987,7 +1062,11 @@ const norm = (e, cv) => { const r = cv.getBoundingClientRect(); return [(e.clien
 let drag = null;
 cvA.addEventListener('pointerdown', e => {
   e.preventDefault(); cvA.setPointerCapture(e.pointerId); const p = norm(e, cvA);
-  if (A.tool === 'none') { drag = { x: e.clientX, idx: A.idx }; return; }
+  if (A.tool === 'none') {
+    const b = A.layers.plane && ballPoint(A.rec);
+    if (b) { const r = cvA.getBoundingClientRect(); const bx = r.left + b[0] / A.rec.w * r.width, by = r.top + b[1] / A.rec.h * r.height; if (Math.hypot(e.clientX - bx, e.clientY - by) < 30) { drag = { ball: true }; return; } }
+    drag = { x: e.clientX, idx: A.idx }; return;
+  }
   if (A.tool === 'angle') { if (!A.draft) A.draft = { type: 'angle', pts: [p] }; else A.draft.pts.push(p); A.draft.preview = null; }
   else if (A.tool === 'free') A.draft = { type: 'free', pts: [p] };
   else A.draft = { type: A.tool, pts: [p, p] };
@@ -995,7 +1074,9 @@ cvA.addEventListener('pointerdown', e => {
 });
 cvA.addEventListener('pointermove', e => {
   if (A.tool === 'none') {
-    if (!drag) return; const di = Math.round((e.clientX - drag.x) / 10); const ni = Math.max(0, Math.min(A.rec.frames.length - 1, drag.idx + di));
+    if (!drag) return;
+    if (drag.ball) { const p = norm(e, cvA); A.rec.ball = [Math.min(Math.max(p[0], 0), 1), Math.min(Math.max(p[1], 0), 1)]; drawAnalysis(); return; }
+    const di = Math.round((e.clientX - drag.x) / 10); const ni = Math.max(0, Math.min(A.rec.frames.length - 1, drag.idx + di));
     if (ni !== A.idx) { A.idx = ni; $('#an-scrub').value = ni; drawAnalysis(); updateTime(); const v = $('#an-video'); v.pause(); if (!v.seeking) v.currentTime = A.rec.frames[ni].t; }
     return;
   }
@@ -1007,7 +1088,10 @@ cvA.addEventListener('pointermove', e => {
   drawAnalysis();
 });
 cvA.addEventListener('pointerup', e => {
-  if (A.tool === 'none') { if (drag) { const i = A.idx; drag = null; gotoFrame(i); } return; }
+  if (A.tool === 'none') {
+    if (drag && drag.ball) { drag = null; Store.put(A.rec); return; }
+    if (drag) { const i = A.idx; drag = null; gotoFrame(i); } return;
+  }
   if (!A.draft) return; const p = norm(e, cvA); const d = A.draft;
   if (d.type === 'angle') { if (d.pts.length < 3) { d.preview = null; drawAnalysis(); return; } delete d.preview; }
   else if (d.type !== 'free') d.pts[1] = p;
