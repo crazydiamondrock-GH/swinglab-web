@@ -516,8 +516,12 @@ $('#btn-compare-go').onclick = async () => {
 
 // ---------- 撮影 ----------
 // getUserMedia でカメラ映像を出し、MediaRecorder で録画する。撮った動画は取り込み画面へ渡すだけで、外部には送らない。
-const R = { stream: null, recorder: null, chunks: [], state: 'idle', timer: 0, stopTimer: 0, raf: 0, wake: null, audio: null, t0: 0, fps: 0, fpsCb: 0 };
+// 始め方：構えて静止したら自動（骨格検出）／すぐ／タイマー。止め方：打球音を検出して2.5秒後（マイク）／秒数／手動。
+const R = { stream: null, recorder: null, chunks: [], state: 'idle', timer: 0, stopTimer: 0, raf: 0, wake: null, audio: null, t0: 0, fps: 0, fpsCb: 0, mic: null, impactAt: 0, poseLoop: 0, poseHist: [] };
+const POST_IMPACT = 2.5, SOUND_MAX = 15, PRE_IMPACT = 3.0;
 $('#btn-record').onclick = openRecord;
+const recShown = () => $('#v-record').classList.contains('show');
+const wantMic = () => segVal('rstop') === 'sound';
 async function openRecord() {
   leaveCurrent(); freeURLs(); show('v-record');
   leaveHook = closeRecord;
@@ -525,27 +529,36 @@ async function openRecord() {
   if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) { $('#rec-info').textContent = 'このブラウザではアプリ内撮影が使えません。標準カメラで撮って「＋ 動画」から取り込んでください。'; return; }
   await startCamera();
   requestWake();
+  getModel('lite').catch(e => console.warn('model preload failed', e)); // 「構えたら」用
 }
 async function startCamera() {
   stopCamera();
   $('#rec-info').textContent = 'カメラを準備しています…';
   const fps = +segVal('rfps');
   const want = { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: fps } };
+  const audio = wantMic() ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false } : false;
   try {
-    R.stream = await navigator.mediaDevices.getUserMedia({ video: want, audio: false });
+    R.stream = await navigator.mediaDevices.getUserMedia({ video: want, audio });
   } catch (e) {
-    console.error(e);
-    $('#rec-info').textContent = e.name === 'NotAllowedError'
-      ? 'カメラの使用が許可されていません。iPhoneの「設定」→「アプリ」→「Safari」→「カメラ」で「確認」か「許可」にして、もう一度開いてください。'
-      : `カメラを起動できませんでした（${e.name || e.message}）。`;
-    return;
+    if (audio && e.name === 'NotAllowedError') {
+      // マイクだけ断られたときはカメラのみで続ける
+      try { R.stream = await navigator.mediaDevices.getUserMedia({ video: want, audio: false }); toast('マイクが使えないため、打球音では止まりません。', 4000); } catch (e2) { e = e2; }
+    }
+    if (!R.stream) {
+      console.error(e);
+      $('#rec-info').textContent = e.name === 'NotAllowedError'
+        ? 'カメラの使用が許可されていません。iPhoneの「設定」→「アプリ」→「Safari」→「カメラ」で「確認」か「許可」にして、もう一度開いてください。'
+        : `カメラを起動できませんでした（${e.name || e.message}）。`;
+      return;
+    }
   }
-  const v = $('#rec-video'); v.srcObject = R.stream;
+  const v = $('#rec-video'); v.srcObject = new MediaStream(R.stream.getVideoTracks()); // プレビューは映像だけ（音が鳴らないように）
   try { await v.play(); } catch (e) { /* autoplay 属性で再生される */ }
   v.onresize = recLayout; v.onloadedmetadata = recLayout;
   recLayout(); measureFps();
 }
 function stopCamera() {
+  stopMic(); stopPoseWatch();
   if (R.stream) R.stream.getTracks().forEach(t => t.stop());
   R.stream = null; const v = $('#rec-video'); v.srcObject = null;
   if (R.fpsCb && v.cancelVideoFrameCallback) v.cancelVideoFrameCallback(R.fpsCb);
@@ -568,7 +581,8 @@ function recInfo() {
   const v = $('#rec-video'); const st = R.stream.getVideoTracks()[0]?.getSettings() || {};
   const w = v.videoWidth || st.width, h = v.videoHeight || st.height;
   const fps = R.fps ? `実測 約${R.fps}コマ/秒` : (st.frameRate ? `${Math.round(st.frameRate)}コマ/秒` : '');
-  $('#rec-info').textContent = w ? `${w}×${h} · ${fps}` : 'カメラを準備しています…';
+  const mic = wantMic() ? (R.stream.getAudioTracks().length ? ' · マイク準備OK' : ' · マイクなし') : '';
+  $('#rec-info').textContent = w ? `${w}×${h} · ${fps}${mic}` : 'カメラを準備しています…';
 }
 // プレビューの実際のコマ数を測る（設定値どおりに出ているとは限らないため）
 function measureFps() {
@@ -584,30 +598,41 @@ function measureFps() {
   };
   R.fpsCb = v.requestVideoFrameCallback(cb);
 }
-function drawRecGuide() {
-  const cv = $('#rec-canvas'); if (!$('#v-record').classList.contains('show')) return;
-  const { c, W, H } = prepCanvas(cv); const g = segVal('rguide'); if (g === 'none' || !W) return;
-  c.save(); c.strokeStyle = 'rgba(238,243,234,.75)'; c.lineWidth = 1.5; c.setLineDash([8, 6]);
-  // 全身を入れる枠（上下に少し余白を残す）
-  const top = H * 0.06, foot = H * 0.9, bh = foot - top, bw = Math.min(W * 0.84, bh * (g === 'dtl' ? 0.62 : 0.55));
-  c.strokeRect((W - bw) / 2, top, bw, bh);
-  c.beginPath(); c.moveTo(W / 2, top); c.lineTo(W / 2, foot); c.stroke();
-  c.setLineDash([]); c.strokeStyle = '#f5d33c'; c.lineWidth = 2.5;
-  c.beginPath(); c.moveTo((W - bw) / 2 - 10, foot); c.lineTo((W + bw) / 2 + 10, foot); c.stroke();
-  c.fillStyle = '#f5d33c'; c.font = '600 13px "Hiragino Sans",system-ui,sans-serif'; c.textAlign = 'center';
-  c.fillText('足元をこの線に', W / 2, Math.min(H - 6, foot + 18));
-  c.fillStyle = 'rgba(238,243,234,.9)';
-  c.fillText(g === 'dtl' ? '後方：飛球線の後ろ、手元の高さから' : '正面：体の正面、おへその高さから', W / 2, top - 8 > 12 ? top - 8 : top + 16);
-  c.restore();
+function drawRecGuide(pose) {
+  const cv = $('#rec-canvas'); if (!recShown()) return;
+  const { c, W, H } = prepCanvas(cv); if (!W) return;
+  const g = segVal('rguide');
+  if (g !== 'none') {
+    c.save(); c.strokeStyle = 'rgba(238,243,234,.75)'; c.lineWidth = 1.5; c.setLineDash([8, 6]);
+    // 全身を入れる枠（上下に少し余白を残す）
+    const top = H * 0.06, foot = H * 0.9, bh = foot - top, bw = Math.min(W * 0.84, bh * (g === 'dtl' ? 0.62 : 0.55));
+    c.strokeRect((W - bw) / 2, top, bw, bh);
+    c.beginPath(); c.moveTo(W / 2, top); c.lineTo(W / 2, foot); c.stroke();
+    c.setLineDash([]); c.strokeStyle = '#f5d33c'; c.lineWidth = 2.5;
+    c.beginPath(); c.moveTo((W - bw) / 2 - 10, foot); c.lineTo((W + bw) / 2 + 10, foot); c.stroke();
+    c.fillStyle = '#f5d33c'; c.font = '600 13px "Hiragino Sans",system-ui,sans-serif'; c.textAlign = 'center';
+    c.fillText('足元をこの線に', W / 2, Math.min(H - 6, foot + 18));
+    c.fillStyle = 'rgba(238,243,234,.9)';
+    c.fillText(g === 'dtl' ? '後方：飛球線の後ろ、手元の高さから' : '正面：体の正面、おへその高さから', W / 2, top - 8 > 12 ? top - 8 : top + 16);
+    c.restore();
+  }
+  // 「構えたら」の待機中は、検出した骨格を薄く重ねて、認識できているかを見せる
+  if (pose && pose.p) drawSkeleton(c, pose.p, W, H, { alpha: 0.8, width: 2.5, ...(pose.ready ? { colorL: '#7fdc8e', colorR: '#7fdc8e' } : {}) });
 }
-$('[data-seg="rguide"]').addEventListener('click', () => requestAnimationFrame(drawRecGuide));
-$('[data-seg="rfps"]').addEventListener('click', () => { if (R.state === 'idle' && $('#v-record').classList.contains('show')) startCamera(); });
+$('[data-seg="rguide"]').addEventListener('click', () => requestAnimationFrame(() => drawRecGuide()));
+$('[data-seg="rfps"]').addEventListener('click', () => { if (R.state === 'idle' && recShown()) startCamera(); });
+$('[data-seg="rstop"]').addEventListener('click', () => {
+  $('#rsens-field').style.display = wantMic() ? '' : 'none';
+  // マイクの要否が変わったらカメラを取り直す
+  if (R.state === 'idle' && recShown() && R.stream && wantMic() !== R.stream.getAudioTracks().length > 0) startCamera();
+});
 
 function recUI() {
   const busy = R.state !== 'idle';
   const b = $('#btn-rec-go'); b.classList.toggle('on', busy); b.setAttribute('aria-label', busy ? '止める' : '撮影開始');
   $$('[data-seg^="r"] button').forEach(x => x.disabled = busy);
   $('#rec-badge').style.display = R.state === 'rec' ? 'block' : 'none';
+  $('#rec-meter').hidden = !(R.state === 'rec' && R.mic);
   if (R.state !== 'count') $('#rec-count').style.display = 'none';
 }
 function beep(freq = 880, ms = 120) {
@@ -617,13 +642,18 @@ function beep(freq = 880, ms = 120) {
     o.connect(g); g.connect(a.destination); o.start(); o.stop(a.currentTime + ms / 1000);
   } catch (e) { /* 音が出なくても撮影は続ける */ }
 }
+function cancelArm(msg) {
+  clearInterval(R.timer); stopPoseWatch(); R.state = 'idle'; recUI(); recInfo(); drawRecGuide(); if (msg) toast(msg);
+}
 $('#btn-rec-go').onclick = () => {
-  if (R.state === 'count') { clearInterval(R.timer); R.state = 'idle'; recUI(); recInfo(); toast('タイマーを止めました'); return; }
+  if (R.state === 'count' || R.state === 'wait') { cancelArm('録画の待機を止めました'); return; }
   if (R.state === 'rec') { stopRecording(); return; }
   if (!R.stream) { startCamera(); return; }
   // 音はユーザー操作の中で準備しておく必要がある（iOS）
   try { R.audio = R.audio || new (window.AudioContext || window.webkitAudioContext)(); R.audio.resume(); } catch (e) { R.audio = null; }
-  let n = +segVal('rtimer');
+  const st = segVal('rstart');
+  if (st === 'pose') { startPoseWatch(); return; }
+  let n = +st;
   if (!n) { startRecording(); return; }
   R.state = 'count'; recUI();
   const el = $('#rec-count'); el.style.display = 'flex'; el.textContent = n; beep();
@@ -634,6 +664,98 @@ $('#btn-rec-go').onclick = () => {
     el.textContent = n; beep();
   }, 1000);
 };
+
+// ----- 構えたら自動で開始 -----
+// 全身が映り、両手が体の前でそろい（手首どうしが近く、肩と膝の間）、約1秒ほぼ動かなければアドレスとみなす。
+const STILL_SEC = 1.0, ARM_DELAY = 2.0;
+async function startPoseWatch() {
+  R.state = 'wait'; recUI(); R.poseHist = [];
+  $('#rec-info').textContent = '骨格検出を準備しています…';
+  let lm;
+  try { lm = await getModel('lite'); } catch (e) { console.error(e); cancelArm(); toast('骨格検出を読み込めませんでした。「すぐ」かタイマーを使ってください。', 5000); return; }
+  if (R.state !== 'wait') return;
+  beep(660, 150);
+  const armAt = performance.now() + ARM_DELAY * 1000;
+  $('#rec-info').textContent = '打席でアドレスして、1秒ほど止まると録画が始まります。もう一度押すと止まります。';
+  const v = $('#rec-video'); let last = 0;
+  const loop = now => {
+    if (R.state !== 'wait') return;
+    R.poseLoop = requestAnimationFrame(loop);
+    if (now - last < 120 || v.readyState < 2) return; // 約8回/秒で十分
+    last = now;
+    let p = null;
+    try { p = convertPose(lm.detectForVideo(v, mpTs).landmarks); } catch (e) { p = null; }
+    mpTs += 120;
+    const ready = addressCheck(p, now);
+    drawRecGuide(p ? { p, ready: ready > 0 } : null);
+    if (now < armAt) return;
+    if (ready >= STILL_SEC) { stopPoseWatch(); startRecording(); }
+  };
+  R.poseLoop = requestAnimationFrame(loop);
+}
+function stopPoseWatch() { cancelAnimationFrame(R.poseLoop); R.poseLoop = 0; R.poseHist = []; }
+// アドレスの形で静止している秒数を返す（形が崩れたら0）
+function addressCheck(p, now) {
+  const v = $('#rec-video'); const w = v.videoWidth || 1, h = v.videoHeight || 1;
+  const P = k => p && p[JI[k]] ? [p[JI[k]][0] * w, p[JI[k]][1] * h] : null;
+  const need = ['nose', 'neck', 'root', 'leftWrist', 'rightWrist', 'leftAnkle', 'rightAnkle'];
+  if (!p || need.some(k => !P(k)) || (!P('leftKnee') && !P('rightKnee'))) { R.poseHist = []; return 0; }
+  const d = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+  const torso = d(P('neck'), P('root')); if (torso < h * 0.08) { R.poseHist = []; return 0; }
+  const lw = P('leftWrist'), rw = P('rightWrist'), hand = [(lw[0] + rw[0]) / 2, (lw[1] + rw[1]) / 2];
+  const knee = P('leftKnee') && P('rightKnee') ? (P('leftKnee')[1] + P('rightKnee')[1]) / 2 : (P('leftKnee') || P('rightKnee'))[1];
+  const shaped = d(lw, rw) < torso * 0.45 && hand[1] > P('neck')[1] + torso * 0.3 && hand[1] < knee;
+  if (!shaped) { R.poseHist = []; return 0; }
+  const key = [P('nose'), hand, P('root')];
+  R.poseHist.push({ t: now, key });
+  while (R.poseHist.length && now - R.poseHist[0].t > STILL_SEC * 1000 + 200) R.poseHist.shift();
+  // 区間内で、頭・手・腰が体幹の長さの8%以上動いていたら静止とみなさない
+  const lim = torso * 0.08;
+  let cut = 0;
+  R.poseHist.forEach((hst, j) => { if (hst.key.some((q, i) => d(q, key[i]) > lim)) cut = j + 1; });
+  if (cut) R.poseHist = R.poseHist.slice(cut);
+  return (now - R.poseHist[0].t) / 1000;
+}
+
+// ----- 打球音で自動停止 -----
+// マイクの音の瞬間的な大きさ（ピーク）が、感度のしきい値と周囲の雑音の何倍かの両方を超えたらインパクトとみなす。
+function startMic() {
+  stopMic();
+  const tr = R.stream?.getAudioTracks(); if (!tr || !tr.length || !R.audio) return false;
+  try {
+    const src = R.audio.createMediaStreamSource(new MediaStream(tr));
+    const an = R.audio.createAnalyser(); an.fftSize = 1024; src.connect(an);
+    R.mic = { src, an, buf: new Float32Array(an.fftSize), floor: 0.01, int: 0 };
+    return true;
+  } catch (e) { console.warn('mic', e); R.mic = null; return false; }
+}
+function stopMic() {
+  if (!R.mic) return; clearInterval(R.mic.int);
+  try { R.mic.src.disconnect(); } catch (e) { /* 無視 */ }
+  R.mic = null;
+}
+function watchImpact() {
+  const m = R.mic; if (!m) return;
+  const th = +segVal('rsens');
+  m.int = setInterval(() => {
+    if (R.state !== 'rec' || R.impactAt) return;
+    m.an.getFloatTimeDomainData(m.buf);
+    let peak = 0, sum = 0;
+    for (const x of m.buf) { const a = Math.abs(x); if (a > peak) peak = a; sum += x * x; }
+    const rms = Math.sqrt(sum / m.buf.length);
+    const meter = $('#rec-meter b'); meter.style.width = `${Math.min(100, peak / th * 100)}%`; meter.style.background = peak >= th ? 'var(--bad)' : 'var(--good)';
+    const el = (performance.now() - R.t0) / 1000;
+    // 録画開始直後（開始音やバックスイング中）は判定しない
+    if (el > 1.2 && peak >= th && peak >= m.floor * 8) {
+      R.impactAt = el; beep(1320, 80);
+      $('#rec-info').textContent = `打球音を検出しました（${F.sec(el)}）。まもなく止まります。`;
+      clearTimeout(R.stopTimer); R.stopTimer = setTimeout(stopRecording, POST_IMPACT * 1000);
+      return;
+    }
+    m.floor = m.floor * 0.97 + rms * 0.03;
+  }, 20);
+}
+
 function pickMime() {
   for (const m of ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm']) if (MediaRecorder.isTypeSupported?.(m)) return m;
   return '';
@@ -641,21 +763,31 @@ function pickMime() {
 function startRecording() {
   const mime = pickMime();
   try {
-    R.recorder = new MediaRecorder(R.stream, { ...(mime ? { mimeType: mime } : {}), videoBitsPerSecond: 16e6 });
+    // 音声は録らない（解析には不要で、ファイルも小さくなる）
+    R.recorder = new MediaRecorder(new MediaStream(R.stream.getVideoTracks()), { ...(mime ? { mimeType: mime } : {}), videoBitsPerSecond: 16e6 });
   } catch (e) { console.error(e); toast('録画を開始できませんでした', 4000); R.state = 'idle'; recUI(); return; }
-  R.chunks = [];
+  R.chunks = []; R.impactAt = 0;
   R.recorder.ondataavailable = e => { if (e.data && e.data.size) R.chunks.push(e.data); };
   R.recorder.onstop = finishRecording;
   R.recorder.start(1000);
-  R.state = 'rec'; R.t0 = performance.now(); recUI(); beep(1320, 300);
-  $('#rec-info').textContent = '録画中。ボタンを押すと止まります。';
-  const len = +segVal('rlen');
-  if (len) R.stopTimer = setTimeout(stopRecording, len * 1000);
+  R.state = 'rec'; R.t0 = performance.now(); beep(1320, 300);
+  drawRecGuide();
+  const stop = segVal('rstop');
+  const sound = stop === 'sound' && startMic();
+  recUI();
+  if (sound) { watchImpact(); R.stopTimer = setTimeout(stopRecording, SOUND_MAX * 1000); $('#rec-info').textContent = '録画中。打球音で自動で止まります。'; }
+  else {
+    if (stop === 'sound') toast('マイクが使えないため、15秒で止めます。', 3500);
+    const len = stop === 'sound' ? SOUND_MAX : +stop;
+    if (len) R.stopTimer = setTimeout(stopRecording, len * 1000);
+    $('#rec-info').textContent = '録画中。ボタンを押すと止まります。';
+  }
   const tick = () => { if (R.state !== 'rec') return; $('#rec-elapsed').textContent = F.sec((performance.now() - R.t0) / 1000); R.raf = requestAnimationFrame(tick); };
   tick();
 }
 function stopRecording() {
   clearTimeout(R.stopTimer); cancelAnimationFrame(R.raf);
+  if (R.mic) clearInterval(R.mic.int);
   if (R.recorder && R.recorder.state !== 'inactive') { R.recorder.stop(); beep(660, 200); }
 }
 function finishRecording() {
@@ -666,16 +798,19 @@ function finishRecording() {
   const ext = type.includes('mp4') ? 'mp4' : 'webm';
   const file = new File([blob], `swing-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.${ext}`, { type });
   const angle = segVal('rguide');
+  // 打球音を拾えたときは、インパクトの3秒前から最後までを解析範囲の初期値にする
+  const trimStart = R.impactAt ? Math.max(0, R.impactAt - PRE_IMPACT) : 0;
   leaveHook = null; closeRecord();
-  openImport(file, { recorded: true, angle: angle === 'none' ? null : angle });
+  openImport(file, { recorded: true, angle: angle === 'none' ? null : angle, trimStart, impact: !!R.impactAt });
+  R.impactAt = 0;
 }
 async function requestWake() {
   try { if (navigator.wakeLock && !R.wake) { R.wake = await navigator.wakeLock.request('screen'); R.wake.addEventListener('release', () => { R.wake = null; }); } } catch (e) { R.wake = null; }
 }
 function releaseWake() { try { R.wake?.release(); } catch (e) { /* 無視 */ } R.wake = null; }
 document.addEventListener('visibilitychange', () => {
-  if (!$('#v-record').classList.contains('show')) return;
-  if (document.hidden) { if (R.state === 'rec') stopRecording(); else if (R.state === 'count') { clearInterval(R.timer); R.state = 'idle'; recUI(); } }
+  if (!recShown()) return;
+  if (document.hidden) { if (R.state === 'rec') stopRecording(); else if (R.state === 'count' || R.state === 'wait') cancelArm(); }
   else { requestWake(); if (!R.stream && R.state === 'idle') startCamera(); }
 });
 
@@ -696,7 +831,8 @@ function openImport(file, opt = {}) {
     // 録画したWebMなどは長さが不明（Infinity）のことがあるので、末尾へ飛ばして長さを確定させる
     if (!isFinite(v.duration)) { v.ondurationchange = () => { if (isFinite(v.duration)) { v.ondurationchange = null; v.currentTime = 0; v.onloadedmetadata(); } }; v.currentTime = 1e7; return; }
     const d = v.duration || 0; for (const id of ['#trim-start', '#trim-end']) { $(id).max = d.toFixed(2); }
-    $('#trim-start').value = 0; $('#trim-end').value = d.toFixed(2); trimLabels();
+    $('#trim-start').value = Math.min(opt.trimStart || 0, Math.max(0, d - 0.5)).toFixed(2); $('#trim-end').value = d.toFixed(2); trimLabels();
+    if (opt.impact) toast('打球音の位置から、解析する範囲を自動で設定しました。', 3500);
     if (d > 15) toast('長い動画です。スイング部分だけに範囲を絞ると速く正確になります。', 4000);
   };
 }
