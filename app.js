@@ -955,6 +955,86 @@ $('#cmp-play').onclick = async () => {
   C.raf = requestAnimationFrame(loop);
 };
 
+// ---------- 書き出し・読み込み（パソコンなど別の端末で見るため） ----------
+// 1つのファイル（.swinglab）に「動画＋解析結果」をまとめる。外部サーバーは使わず、AirDrop・iCloud Drive などで受け渡す。
+// ファイル名は英数字のみ（日本語名だとブラウザによって名前が崩れるため）
+// 形式：先頭8バイト "SWLB0001" ／ 4バイト（リトルエンディアン）のJSONの長さ ／ JSON ／ 動画のバイト列を順に連結
+const BUNDLE_MAGIC = 'SWLB0001';
+async function makeBundle(recs) {
+  const items = [], parts = []; let off = 0;
+  for (const rec of recs) {
+    const blob = await Store.video(rec.id);
+    if (!blob) continue;
+    items.push({ rec, video: { offset: off, size: blob.size, type: blob.type || 'video/mp4', name: blob.name || `${rec.id}.mp4` } });
+    parts.push(blob); off += blob.size;
+  }
+  if (!items.length) throw new Error('書き出せる動画がありません');
+  const json = new TextEncoder().encode(JSON.stringify({ app: 'SwingLab Web', version: 1, exportedAt: Date.now(), items }));
+  const head = new Uint8Array(12); head.set(new TextEncoder().encode(BUNDLE_MAGIC)); new DataView(head.buffer).setUint32(8, json.length, true);
+  return { blob: new Blob([head, json, ...parts], { type: 'application/octet-stream' }), count: items.length };
+}
+async function readBundle(file) {
+  const head = new Uint8Array(await file.slice(0, 12).arrayBuffer());
+  if (head.length < 12 || new TextDecoder().decode(head.slice(0, 8)) !== BUNDLE_MAGIC) return null;
+  const len = new DataView(head.buffer).getUint32(8, true);
+  const meta = JSON.parse(new TextDecoder().decode(await file.slice(12, 12 + len).arrayBuffer()));
+  const base = 12 + len;
+  return meta.items.map(it => ({ rec: it.rec, video: new File([file.slice(base + it.video.offset, base + it.video.offset + it.video.size)], it.video.name, { type: it.video.type }) }));
+}
+function stamp() { const d = new Date(), z = n => String(n).padStart(2, '0'); return `${d.getFullYear()}${z(d.getMonth() + 1)}${z(d.getDate())}-${z(d.getHours())}${z(d.getMinutes())}`; }
+async function exportSwings(recs, label) {
+  toast('書き出しの準備をしています…', 60000);
+  try {
+    const { blob, count } = await makeBundle(recs);
+    const file = new File([blob], `swinglab-${label}-${stamp()}.swinglab`, { type: 'application/octet-stream' });
+    $('#toast').style.display = 'none';
+    // iPhone は共有シート（AirDrop・ファイルに保存など）、パソコンは通常のダウンロード
+    const data = { files: [file] };
+    const mobile = /iPhone|iPad|Android/.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent));
+    if (mobile && navigator.canShare?.(data)) {
+      try { await navigator.share(data); } catch (e) { if (e.name !== 'AbortError') { console.warn(e); download(file); } }
+    } else download(file);
+    return count;
+  } catch (e) { console.error(e); toast(e.message || '書き出せませんでした', 5000); }
+}
+function download(file) {
+  const u = URL.createObjectURL(file); const a = document.createElement('a'); a.href = u; a.download = file.name; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(u), 60000);
+  toast(`${file.name} を保存しました`, 4000);
+}
+$('#btn-export-all').onclick = async () => {
+  const list = await Store.all(); if (!list.length) { toast('書き出すスイングがありません'); return; }
+  exportSwings(list.sort((a, b) => a.createdAt - b.createdAt), `${list.length}swings`);
+};
+$('#btn-export-one').onclick = () => { if (A.rec) exportSwings([A.rec], '1swing'); };
+$('#bundle-input').addEventListener('change', async e => {
+  const f = e.target.files[0]; e.target.value = ''; if (!f) return;
+  let items;
+  try { items = await readBundle(f); } catch (err) { console.error(err); toast('ファイルを読み込めませんでした（壊れている可能性があります）', 5000); return; }
+  if (!items) {
+    // .swinglab ではなく動画が選ばれたときは通常の取り込みへ
+    if ((f.type || '').startsWith('video/') || /\.(mov|mp4|m4v|webm)$/i.test(f.name)) { openImport(f); return; }
+    toast('SwingLab の書き出しファイル（.swinglab）を選んでください', 5000); return;
+  }
+  const have = new Set((await Store.all()).map(r => r.id));
+  const dup = items.filter(it => have.has(it.rec.id)).length;
+  const run = async overwrite => {
+    let n = 0;
+    try {
+      for (const it of items) {
+        if (have.has(it.rec.id) && !overwrite) continue;
+        await Store.putVideo(it.rec.id, it.video); await Store.put(it.rec); n++;
+      }
+      goHome(); toast(n ? `${n}本を読み込みました` : '新しいスイングはありませんでした', 4000);
+    } catch (err) { console.error(err); goHome(); toast(`読み込みの途中で失敗しました（${n}本は保存済み）。空き容量を確認してください。`, 6000); }
+  };
+  if (!dup) { run(false); return; }
+  sheet(`${items.length}本のうち${dup}本はすでにあります`, '「上書き」にすると、局面の修正や線をファイルの内容に置き換えます。「新しい分だけ」は、すでにあるスイングをそのまま残します。', [
+    { label: '上書きする', cls: 'primary', fn: () => run(true) },
+    { label: '新しい分だけ', fn: () => run(false) },
+  ]);
+});
+
 window.addEventListener('resize', () => { if ($('#v-analysis').classList.contains('show')) drawAnalysis(); if ($('#v-compare').classList.contains('show')) drawCompare(); if ($('#v-record').classList.contains('show')) recLayout(); });
 
 // テスト用に公開
