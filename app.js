@@ -310,11 +310,86 @@ const F = {
   sec: v => `${v.toFixed(2)}秒`,
   head: m => m.headX == null ? '—' : `左右${F.spct(m.headX)} / 上下${F.spct(m.headY)}`,
 };
-function tempo(rec) {
+function tempoRaw(rec) {
   const t = i => rec.phases[i] != null ? rec.frames[rec.phases[i]]?.t : null;
   const a = t('address'), tp = t('top'), im = t('impact');
   if (a == null || tp == null || im == null || !(tp > a) || !(im > tp)) return null;
   return { back: tp - a, down: im - tp, ratio: (tp - a) / (im - tp) };
+}
+// 秒数はスロー動画なら実際の時間に直す（比は変わらない）
+function tempo(rec) {
+  const r = tempoRaw(rec); if (!r) return null; const k = slowFactor(rec);
+  return { back: r.back / k, down: r.down / k, ratio: r.ratio };
+}
+
+// ---------- ヘッドスピード・飛距離の目安 ----------
+// 手首（両手首の中点）の速さをピクセル→メートルに直し、腕＋クラブのてこの比を掛けてヘッドスピードを推定する。
+// 長さの基準は脚（股関節→膝→足首）。脚の長さは身長の約49%（人体寸法の平均値）として換算する。
+// 2D動画からの推定なので、あくまで目安。範囲（±20%）付きで表示する。
+const SLOWS = [1, 4, 8];
+const SLOW_LABEL = { 1: '等速（30・60コマ）', 4: '1/4スロー（120コマ）', 8: '1/8スロー（240コマ）' };
+// 手の速さ→ヘッドの速さの比（ドライバー基準5.0、クラブが短いほど小さく）と、ヘッドスピード1m/sあたりの飛距離（ヤード）
+const CLUBS = {
+  driver: { label: 'ドライバー', lever: 5.0, yd: 5.5 },
+  fw: { label: 'フェアウェイウッド', lever: 4.8, yd: 5.0 },
+  ut: { label: 'ユーティリティ', lever: 4.6, yd: 4.6 },
+  i5: { label: '5番アイアン', lever: 4.5, yd: 4.5 },
+  i7: { label: '7番アイアン', lever: 4.4, yd: 4.2 },
+  i9: { label: '9番アイアン', lever: 4.3, yd: 3.9 },
+  pw: { label: 'ピッチングウェッジ', lever: 4.2, yd: 3.6 },
+};
+const Pref = {
+  get(k, d) { try { const v = localStorage.getItem('swinglab.' + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem('swinglab.' + k, JSON.stringify(v)); } catch (e) { /* 保存できなくても動作は続ける */ } },
+};
+// スローの倍率。取り込み後に設定されていなければ、ダウンスイングの長さ（実際は約0.3秒）から推測する
+function slowGuess(rec) {
+  const r = tempoRaw(rec); if (!r) return 1;
+  const k = r.down / 0.3; let best = 1;
+  for (const s of SLOWS) if (Math.abs(Math.log(k / s)) < Math.abs(Math.log(k / best))) best = s;
+  return best;
+}
+function slowFactor(rec) { return SLOWS.includes(rec.slow) ? rec.slow : slowGuess(rec); }
+function legLengthPx(rec) {
+  const { frames, w, h } = rec; const n = frames.length;
+  const from = rec.phases.address ?? 0, to = rec.phases.top ?? Math.min(n - 1, from + 30);
+  const v = [];
+  for (let i = from; i <= Math.max(from, to); i++) {
+    const p = frames[i]?.p; if (!p) continue;
+    for (const s of ['left', 'right']) {
+      const a = p[JI[s + 'Hip']], b = p[JI[s + 'Knee']], c = p[JI[s + 'Ankle']];
+      if (a && b && c) v.push(Math.hypot((a[0] - b[0]) * w, (a[1] - b[1]) * h) + Math.hypot((b[0] - c[0]) * w, (b[1] - c[1]) * h));
+    }
+  }
+  if (v.length < 3) return null;
+  v.sort((x, y) => x - y); return v[Math.floor(v.length / 2)];
+}
+function headSpeed(rec) {
+  const ti = rec.phases.top, ii = rec.phases.impact;
+  if (ti == null || ii == null || !(ii > ti)) return { err: 'トップとインパクトの局面が必要です。' };
+  const heightCm = Pref.get('heightCm', 170);
+  const leg = legLengthPx(rec); if (!leg) return { err: '脚（腰・膝・足首）が映っていないため、長さの基準を取れません。' };
+  const mPerPx = heightCm / 100 * 0.49 / leg;
+  const k = slowFactor(rec);
+  const { frames, w, h } = rec; const n = frames.length;
+  const pt = i => { const q = handPoint(frames[i].p); return q ? [q[0] * w, q[1] * h] : null; };
+  // 速さは前後のコマとの差（中心差分）で求め、骨格の誤検出による1コマだけの跳ねは2番目に速い値を使って避ける
+  const lo = Math.max(1, ti), hi = Math.min(n - 2, ii + 2); const sp = [];
+  for (let i = lo; i <= hi; i++) {
+    const a = pt(i - 1), b = pt(i + 1); if (!a || !b) continue;
+    const dt = (frames[i + 1].t - frames[i - 1].t) / k; if (dt <= 0) continue;
+    sp.push(Math.hypot(b[0] - a[0], b[1] - a[1]) * mPerPx / dt);
+  }
+  if (sp.length < 2) return { err: 'ダウンスイング中の手首を検出できませんでした。' };
+  sp.sort((x, y) => y - x);
+  const hand = sp[1];
+  const club = CLUBS[rec.club] || CLUBS.driver;
+  // 後方撮影は飛球線方向の動きが映らない分、手の速さが小さく見えるので補う
+  const view = rec.angle === 'dtl' ? 1.25 : 1.0;
+  const cal = Pref.get('hsCal.' + rec.angle, 1);
+  const hs = hand * club.lever * view * cal;
+  const realFps = (rec.fps || 30) * k;
+  return { hs, lo: hs * 0.8, hi: hs * 1.2, hand, club, yd: hs * club.yd, heightCm, k, realFps, cal, raw: hs / cal };
 }
 function frameItems(rec, idx) {
   const m = keyMetrics(rec, idx), Ls = sideLabel(lead(rec.hand)), Ts = sideLabel(trail(rec.hand)), dtl = rec.angle === 'dtl';
@@ -1037,11 +1112,41 @@ function renderMetrics() {
   const rec = A.rec, el = $('#an-metrics');
   if (A.tab === 'frame') { el.innerHTML = `<p class="mute">${F.sec(rec.frames[A.idx].t - rec.start)} のコマ（2Dの見かけの値）</p>` + frameItems(rec, A.idx).map(itemHTML).join(''); return; }
   const s = summary(rec);
-  el.innerHTML = (s.tp ? `<div class="tempo"><div><span class="mute">バック</span><b>${s.tp.back.toFixed(2)}</b><span class="mute">秒</span></div><div><span class="mute">ダウン</span><b>${s.tp.down.toFixed(2)}</b><span class="mute">秒</span></div><div><span class="mute">テンポ比</span><b>${s.tp.ratio.toFixed(1)}</b><span class="mute">: 1</span></div></div>` : '')
+  el.innerHTML = hsHTML(rec) + (s.tp ? `<div class="tempo"><div><span class="mute">バック</span><b>${s.tp.back.toFixed(2)}</b><span class="mute">秒</span></div><div><span class="mute">ダウン</span><b>${s.tp.down.toFixed(2)}</b><span class="mute">秒</span></div><div><span class="mute">テンポ比</span><b>${s.tp.ratio.toFixed(1)}</b><span class="mute">: 1</span></div></div>` : '')
     + s.adv.map(([t, lv]) => `<div class="adv ${lv}">${esc(t)}</div>`).join('')
     + s.secs.map(([t, items]) => `<h3>${esc(t)}</h3>` + items.map(itemHTML).join('')).join('')
     + `<p class="mute" style="margin-top:16px">数値はカメラの位置や服装で変わる2Dの見かけの値です。同じ条件で撮った過去の自分との比較に向いています。</p>`;
 }
+function hsHTML(rec) {
+  const r = headSpeed(rec); const k = slowFactor(rec); const auto = !SLOWS.includes(rec.slow);
+  const club = CLUBS[rec.club] ? rec.club : 'driver';
+  const body = r.err ? `<div class="adv caution">${esc(r.err)}</div>`
+    : `<div class="hs"><div><span class="mute">ヘッドスピード</span><b>${r.hs.toFixed(0)}</b><span class="mute">m/s</span><small>${r.lo.toFixed(0)}〜${r.hi.toFixed(0)} m/s</small></div>`
+      + `<div><span class="mute">飛距離（${esc(r.club.label)}）</span><b>${(Math.round(r.yd / 5) * 5).toFixed(0)}</b><span class="mute">ヤード</span><small>${(Math.round(r.yd * 0.8 / 5) * 5).toFixed(0)}〜${(Math.round(r.yd * 1.2 / 5) * 5).toFixed(0)} ヤード</small></div></div>`
+      + (r.realFps < 100 ? `<p class="mute" style="margin:4px 0">${Math.round(r.realFps)}コマ/秒の動画はインパクト付近の手がぶれやすく、低めに出ることがあります。スロー撮影（240コマ）だと安定します。</p>` : '');
+  return `<h3 style="margin-top:4px">ヘッドスピード・飛距離（目安）</h3>` + body
+    + `<div class="hs-set"><label>身長<span class="row"><input type="number" id="hs-height" inputmode="numeric" min="120" max="220" step="1" value="${esc(Pref.get('heightCm', 170))}">cm</span></label>`
+    + `<label>クラブ<select id="hs-club">${Object.entries(CLUBS).map(([v, c]) => `<option value="${v}" ${v === club ? 'selected' : ''}>${esc(c.label)}</option>`).join('')}</select></label>`
+    + `<label>動画の速さ<select id="hs-slow"><option value="" ${auto ? 'selected' : ''}>自動（${esc(SLOW_LABEL[slowGuess(rec)])}）</option>${SLOWS.map(s => `<option value="${s}" ${!auto && s === k ? 'selected' : ''}>${esc(SLOW_LABEL[s])}</option>`).join('')}</select></label></div>`
+    + (r.err ? '' : `<div class="row" style="margin:6px 0"><button id="hs-cal" class="grow">実測値で補正${r.cal !== 1 ? `（いま×${r.cal.toFixed(2)}）` : ''}</button>${r.cal !== 1 ? '<button id="hs-cal-reset">補正を消す</button>' : ''}</div>`)
+    + `<p class="mute" style="margin:4px 0 8px">手首の速さと身長から計算した大まかな目安です（±20%程度の幅があります）。練習場の測定器などで測った値があれば「実測値で補正」で合わせられます（${rec.angle === 'dtl' ? '後方' : '正面'}撮影ごとに保存）。</p>`;
+}
+$('#an-metrics').addEventListener('change', async e => {
+  const rec = A.rec; if (!rec) return;
+  if (e.target.id === 'hs-height') { const v = +e.target.value; if (v >= 120 && v <= 220) Pref.set('heightCm', v); else toast('身長は120〜220cmで入力してください'); renderMetrics(); }
+  else if (e.target.id === 'hs-club') { rec.club = e.target.value; await Store.put(rec); renderMetrics(); }
+  else if (e.target.id === 'hs-slow') { rec.slow = e.target.value ? +e.target.value : null; await Store.put(rec); renderMetrics(); }
+});
+$('#an-metrics').addEventListener('click', e => {
+  const rec = A.rec; if (!rec) return;
+  if (e.target.id === 'hs-cal') {
+    const r = headSpeed(rec); if (r.err) return;
+    const s = prompt(`測定器で測ったヘッドスピード（m/s）を入力してください。\nこの動画の推定値は ${r.hs.toFixed(1)} m/s です。`, r.hs.toFixed(0));
+    if (s == null) return; const v = parseFloat(String(s).replace(/[^0-9.]/g, ''));
+    if (!(v >= 10 && v <= 70)) { toast('10〜70 m/s の数値を入力してください'); return; }
+    Pref.set('hsCal.' + rec.angle, v / r.raw); renderMetrics(); toast('補正しました。次の動画からも使われます');
+  } else if (e.target.id === 'hs-cal-reset') { Pref.set('hsCal.' + rec.angle, 1); renderMetrics(); }
+});
 $('#btn-delete').onclick = () => sheet('このスイングを削除しますか？', '取り込んだ動画と解析結果が消えます。元に戻せません。写真アプリの元の動画は消えません。', [
   { label: '削除する', cls: 'danger', fn: async () => { await Store.remove(A.rec.id); leaveCurrent(); goHome(); toast('削除しました'); } },
 ]);

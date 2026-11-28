@@ -89,6 +89,15 @@ th:first-child,td:first-child{text-align:left}
 .seg.s4{grid-template-columns:repeat(4,minmax(0,1fr))}
 .seg.s4 button{padding:0 4px;white-space:nowrap}
 .seg.s3{grid-template-columns:repeat(3,minmax(0,1fr))}
+.hs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:8px 0}
+.hs div{background:var(--panel);border-radius:12px;padding:10px;text-align:center}
+.hs b{display:block;font-size:30px;line-height:1.2;color:var(--flag);font-variant-numeric:tabular-nums}
+.hs small{display:block;font-size:13px;color:var(--mute);font-variant-numeric:tabular-nums}
+.hs-set{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.6fr);gap:6px;margin:8px 0}
+.hs-set label:last-child{grid-column:1/-1}
+.hs-set label{display:grid;gap:4px;font-size:13px;color:var(--mute)}
+.hs-set .row{flex-wrap:nowrap;gap:4px;color:var(--ink)}
+.hs-set input,.hs-set select{background:var(--panel);border:1px solid var(--line);border-radius:10px;min-height:44px;padding:0 6px;font-size:16px;width:100%}
 @media (prefers-reduced-motion:reduce){.prog i{transition:none}}
 </style>
 </head>
@@ -203,6 +212,6 @@ th:first-child,td:first-child{text-align:left}
 <div class="toast" id="toast"></div>
 
 <!-- 更新のたびに v= を変えて、古い app.js がキャッシュから読まれないようにする -->
-<script type="module" src="app.js?v=20261128b"></script>
+<script type="module" src="app.js?v=20261128hs"></script>
 </body>
 </html>
