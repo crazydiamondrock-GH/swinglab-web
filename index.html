@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>SwingLab スイング解析</title>
+<style>
+/* VOICE: 練習場で使う道具。静かで速く、映像が主役
+   IDEA: 夜の練習場の打席。暗い芝の上に、黄色いフラッグとチョークの線
+   PICTURE: スイング動画そのもの。骨格と補助線を重ねて大きく
+   COLOUR and TYPE: 深い芝色の地、チョークの白、フラッグの黄。Noto Sans JP
+   LAYOUT: 上に映像、下に操作と数値。縦一列、親指で届く位置にボタン */
+:root{color-scheme:dark;--bg:#0f1a14;--panel:#16251c;--line:#24382b;--ink:#eef3ea;--mute:#9db3a3;--flag:#f5d33c;--blue:#5ec8f2;--orange:#ff9b4a;--bad:#ff7a6b;--good:#7fdc8e}
+*{box-sizing:border-box;min-width:0;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Noto Sans JP","Hiragino Sans",system-ui,sans-serif;overflow-x:clip}
+body{padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+button,select,input{font:inherit;color:inherit}
+button{background:var(--panel);border:1px solid var(--line);border-radius:12px;min-height:44px;padding:0 14px;cursor:pointer}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--flag);outline-offset:2px}
+button.on{background:var(--flag);color:#1b1a0c;border-color:var(--flag);font-weight:700}
+button.primary{background:var(--flag);color:#1b1a0c;border:0;font-weight:700}
+button:disabled{opacity:.4}
+select,input[type=text]{background:var(--panel);border:1px solid var(--line);border-radius:10px;min-height:44px;padding:0 10px;font-size:16px;width:100%}
+input[type=range]{width:100%;accent-color:var(--flag);height:32px}
+header{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--bg);z-index:5}
+header h1{font-size:20px;margin:0;flex:1;line-height:1.2}
+header .back{padding:0 12px}
+.view{display:none;max-width:900px;margin:0 auto}
+.view.show{display:block}
+.pad{padding:14px 16px}
+.mute{color:var(--mute);font-size:14px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.grow{flex:1}
+.list{display:grid;gap:10px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:12px;display:flex;gap:12px;align-items:center}
+.card .t{font-weight:700}
+.card input[type=checkbox]{width:24px;height:24px;accent-color:var(--flag)}
+.empty{border:1px dashed var(--line);border-radius:16px;padding:28px 18px;text-align:center}
+.empty svg{width:140px;height:140px;display:block;margin:0 auto 10px}
+.stage{position:relative;background:#000;width:100%;overflow:hidden;touch-action:none}
+.stage video{display:block;width:100%;height:100%;object-fit:contain}
+.stage canvas{position:absolute;inset:0;width:100%;height:100%}
+.pair{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:4px}
+.pair .lbl{position:absolute;left:6px;top:6px;background:rgba(0,0,0,.55);border-radius:8px;padding:0 8px;font-size:13px;font-weight:700}
+.bar{display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:8px 12px}
+.bar button{padding:0 10px}
+.chips{display:flex;gap:6px;overflow-x:auto;padding:6px 12px;scrollbar-width:none}
+.chips button{flex:none;min-height:38px;border-radius:20px;font-size:14px}
+.time{font-variant-numeric:tabular-nums;font-size:14px;color:var(--mute);white-space:nowrap}
+.tabs{display:flex;border-bottom:1px solid var(--line);margin:4px 12px 0}
+.tabs button{flex:1;border:0;border-radius:0;background:none;border-bottom:3px solid transparent}
+.tabs button.on{color:var(--flag);border-bottom-color:var(--flag);background:none}
+.metrics{padding:10px 16px 40px}
+.metrics h3{font-size:16px;margin:16px 0 6px}
+.mi{display:flex;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid var(--line)}
+.mi .v{font-weight:700;text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+.mi .d{font-size:13px;color:var(--mute)}
+.v.caution{color:var(--bad)}.v.good{color:var(--good)}
+.adv{padding:8px 12px;border-radius:10px;margin:6px 0;font-size:15px;background:var(--panel);border-left:4px solid var(--mute)}
+.adv.caution{border-left-color:var(--bad)}.adv.good{border-left-color:var(--good)}
+.tempo{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:8px 0}
+.tempo div{background:var(--panel);border-radius:12px;padding:10px;text-align:center}
+.tempo b{display:block;font-size:24px;font-variant-numeric:tabular-nums}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{padding:8px 6px;border-bottom:1px solid var(--line);text-align:right;font-variant-numeric:tabular-nums}
+th:first-child,td:first-child{text-align:left}
+.prog{height:10px;background:var(--panel);border-radius:6px;overflow:hidden;margin:12px 0}
+.prog i{display:block;height:100%;width:0;background:var(--flag);transition:width .2s}
+.field{display:grid;gap:6px;margin:12px 0}
+.field label{font-size:14px;color:var(--mute)}
+.seg{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+.sheet{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;align-items:flex-end;justify-content:center;z-index:20}
+.sheet.show{display:flex}
+.sheet .box{background:var(--bg);border-top:1px solid var(--line);border-radius:18px 18px 0 0;width:100%;max-width:560px;padding:16px 16px calc(16px + env(safe-area-inset-bottom))}
+.sheet .box .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:10px}
+.toast{position:fixed;left:50%;bottom:calc(24px + env(safe-area-inset-bottom));transform:translateX(-50%);background:#2b3f31;padding:10px 16px;border-radius:12px;display:none;z-index:30;max-width:90vw}
+.filebtn{position:relative;overflow:hidden;display:inline-flex;align-items:center;justify-content:center}
+.filebtn input{position:absolute;inset:0;opacity:0;cursor:pointer}
+@media (prefers-reduced-motion:reduce){.prog i{transition:none}}
+</style>
+</head>
+<body>
+
+<!-- 一覧 -->
+<section class="view show" id="v-home">
+  <header><h1>SwingLab</h1>
+    <button id="btn-compare-mode">比較</button>
+    <label class="filebtn primary" style="border-radius:12px;min-height:44px;padding:0 14px;background:var(--flag);color:#1b1a0c;font-weight:700">＋ 動画<input type="file" id="file-input" accept="video/*"></label>
+  </header>
+  <div class="pad">
+    <div id="compare-hint" class="mute" style="display:none;margin-bottom:10px">比較する動画を2本選んでください。<button id="btn-compare-go" class="primary" disabled style="margin-left:8px">比較する</button></div>
+    <div class="list" id="swing-list"></div>
+    <p class="mute" id="storage-note" style="margin-top:18px">動画と解析結果はこのブラウザの中だけに保存されます。外部には送信しません。</p>
+  </div>
+</section>
+
+<!-- 取り込み -->
+<section class="view" id="v-import">
+  <header><button class="back" data-back>‹ 戻る</button><h1>取り込み</h1></header>
+  <div class="stage" id="import-stage"><video id="import-video" playsinline muted preload="auto"></video></div>
+  <div class="pad">
+    <div class="field"><label>解析する範囲（スイング部分だけに絞ると精度が上がります）</label>
+      <div class="row"><span class="time" style="width:4.5em">開始</span><input type="range" id="trim-start" min="0" max="1" step="0.01" value="0" class="grow"><span class="time" id="trim-start-l">0.00秒</span></div>
+      <div class="row"><span class="time" style="width:4.5em">終了</span><input type="range" id="trim-end" min="0" max="1" step="0.01" value="1" class="grow"><span class="time" id="trim-end-l">0.00秒</span></div>
+    </div>
+    <div class="field"><label for="imp-title">タイトル</label><input type="text" id="imp-title"></div>
+    <div class="field"><label>利き手</label><div class="seg" data-seg="hand"><button data-v="right" class="on">右打ち</button><button data-v="left">左打ち</button></div></div>
+    <div class="field"><label>撮影方向</label><div class="seg" data-seg="angle"><button data-v="dtl" class="on">後方（飛球線後ろ）</button><button data-v="faceOn">正面</button></div></div>
+    <div class="field"><label>解析の細かさ</label><div class="seg" data-seg="fps"><button data-v="30" class="on">標準（30コマ/秒）</button><button data-v="60">細かく（60コマ/秒）</button></div></div>
+    <div class="field"><label>骨格検出モデル</label><div class="seg" data-seg="model"><button data-v="full" class="on">高精度</button><button data-v="lite">軽量・速い</button></div></div>
+    <div id="imp-progress" style="display:none"><div class="prog"><i id="imp-bar"></i></div><div class="mute" id="imp-status"></div></div>
+    <div class="row" style="margin-top:14px"><button class="primary grow" id="btn-analyze">解析する</button><button id="btn-cancel" style="display:none">キャンセル</button></div>
+    <p class="mute">撮影のコツ：三脚で固定し、頭から足先まで全身を入れる。明るい場所で、1本の動画に1スイング。</p>
+  </div>
+</section>
+
+<!-- 分析 -->
+<section class="view" id="v-analysis">
+  <header><button class="back" data-back>‹ 一覧</button><h1 id="an-title">分析</h1><button id="btn-delete" aria-label="削除">削除</button></header>
+  <div class="stage" id="an-stage"><video id="an-video" playsinline muted preload="auto"></video><canvas id="an-canvas"></canvas></div>
+  <div class="bar">
+    <button id="an-prev" aria-label="1コマ戻る">◀︎</button>
+    <button id="an-play" class="primary" style="min-width:64px">再生</button>
+    <button id="an-next" aria-label="1コマ進む">▶︎</button>
+    <select id="an-rate" style="width:auto"><option value="0.125">1/8</option><option value="0.25" selected>1/4</option><option value="0.5">1/2</option><option value="1">等速</option></select>
+    <span class="time grow" id="an-time" style="text-align:right">0.00秒</span>
+  </div>
+  <div style="padding:0 12px"><input type="range" id="an-scrub" min="0" max="0" step="1" value="0" aria-label="コマ位置"></div>
+  <div class="chips" id="an-phases"></div>
+  <div class="chips" id="an-tools">
+    <button data-tool="none" class="on">操作</button>
+    <button data-tool="line">直線</button>
+    <button data-tool="angle">角度</button>
+    <button data-tool="circle">円</button>
+    <button data-tool="free">手描き</button>
+    <button id="tool-undo">1つ戻す</button>
+    <button id="tool-clear">線を消す</button>
+  </div>
+  <div class="chips" id="an-layers">
+    <button data-layer="skel" class="on">骨格</button>
+    <button data-layer="trail" class="on">手の軌跡</button>
+    <button data-layer="guide" class="on">アドレス基準線</button>
+  </div>
+  <div class="tabs"><button data-tab="summary" class="on">サマリー</button><button data-tab="frame">このコマ</button></div>
+  <div class="metrics" id="an-metrics"></div>
+</section>
+
+<!-- 比較 -->
+<section class="view" id="v-compare">
+  <header><button class="back" data-back>‹ 一覧</button><h1>比較</h1><button id="cmp-swap">入替</button></header>
+  <div class="pair">
+    <div class="stage" id="cmp-stage-a"><video id="cmp-va" playsinline muted preload="auto"></video><canvas id="cmp-ca"></canvas><span class="lbl">A</span></div>
+    <div class="stage" id="cmp-stage-b"><video id="cmp-vb" playsinline muted preload="auto"></video><canvas id="cmp-cb"></canvas><span class="lbl">B</span></div>
+  </div>
+  <div class="bar">
+    <button id="cmp-prev">◀︎</button>
+    <button id="cmp-play" class="primary" style="min-width:64px">再生</button>
+    <button id="cmp-next">▶︎</button>
+    <select id="cmp-rate" style="width:auto"><option value="0.125">1/8</option><option value="0.25" selected>1/4</option><option value="0.5">1/2</option><option value="1">等速</option></select>
+    <button id="cmp-overlay">Bの骨格をAに重ねる</button>
+  </div>
+  <div style="padding:0 12px"><input type="range" id="cmp-scrub" min="0" max="3" step="0.005" value="0" aria-label="進行度"></div>
+  <div class="chips" id="cmp-phases"></div>
+  <div class="metrics" id="cmp-metrics"></div>
+</section>
+
+<div class="sheet" id="sheet"><div class="box"><div id="sheet-title" style="font-weight:700"></div><div class="mute" id="sheet-sub"></div><div class="grid" id="sheet-grid"></div><button style="width:100%;margin-top:10px" id="sheet-close">閉じる</button></div></div>
+<div class="toast" id="toast"></div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

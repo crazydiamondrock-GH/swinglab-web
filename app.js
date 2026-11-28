@@ -1,0 +1,739 @@
+// SwingLab Web — iPhone の Safari で動くゴルフスイング解析
+// 骨格検出は MediaPipe Pose Landmarker（端末内で実行、外部送信なし）
+// 局面検出と指標計算は SwingLab（iOS 版）のロジックを移植
+import { FilesetResolver, PoseLandmarker } from './vision_bundle.mjs';
+
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+let toastTimer;
+function toast(msg, ms = 2600) {
+  const t = $('#toast'); t.textContent = msg; t.style.display = 'block';
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.style.display = 'none', ms);
+}
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// ---------- 関節定義 ----------
+const J = ['nose', 'leftEye', 'rightEye', 'leftEar', 'rightEar', 'neck', 'leftShoulder', 'rightShoulder', 'leftElbow', 'rightElbow', 'leftWrist', 'rightWrist', 'root', 'leftHip', 'rightHip', 'leftKnee', 'rightKnee', 'leftAnkle', 'rightAnkle'];
+const JI = Object.fromEntries(J.map((n, i) => [n, i]));
+const MP = [0, 2, 5, 7, 8, null, 11, 12, 13, 14, 15, 16, null, 23, 24, 25, 26, 27, 28];
+const BONES = [['leftShoulder', 'rightShoulder'], ['leftShoulder', 'leftElbow'], ['leftElbow', 'leftWrist'], ['rightShoulder', 'rightElbow'], ['rightElbow', 'rightWrist'], ['leftShoulder', 'leftHip'], ['rightShoulder', 'rightHip'], ['leftHip', 'rightHip'], ['leftHip', 'leftKnee'], ['leftKnee', 'leftAnkle'], ['rightHip', 'rightKnee'], ['rightKnee', 'rightAnkle'], ['neck', 'nose']];
+const PHASES = ['address', 'top', 'impact', 'finish'];
+const PHASE_LABEL = { address: 'アドレス', top: 'トップ', impact: 'インパクト', finish: 'フィニッシュ' };
+const VIS_MIN = 0.3;
+
+// ---------- 保存（IndexedDB、使えなければメモリ） ----------
+const Store = {
+  db: null, mem: { swings: new Map(), videos: new Map() }, persistent: false,
+  async open() {
+    try {
+      this.db = await new Promise((res, rej) => {
+        const rq = indexedDB.open('swinglab', 1);
+        rq.onupgradeneeded = () => { rq.result.createObjectStore('swings', { keyPath: 'id' }); rq.result.createObjectStore('videos', { keyPath: 'id' }); };
+        rq.onsuccess = () => res(rq.result); rq.onerror = () => rej(rq.error);
+      });
+      this.persistent = true;
+    } catch (e) { this.db = null; this.persistent = false; }
+  },
+  tx(store, mode, fn) {
+    return new Promise((res, rej) => {
+      const t = this.db.transaction(store, mode); const s = t.objectStore(store); const r = fn(s);
+      t.oncomplete = () => res(r && r.result); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error);
+    });
+  },
+  async all() {
+    if (!this.db) return [...this.mem.swings.values()];
+    return (await this.tx('swings', 'readonly', s => s.getAll())) || [];
+  },
+  async put(rec) { if (!this.db) { this.mem.swings.set(rec.id, rec); return; } await this.tx('swings', 'readwrite', s => s.put(rec)); },
+  async putVideo(id, blob) { if (!this.db) { this.mem.videos.set(id, blob); return; } await this.tx('videos', 'readwrite', s => s.put({ id, blob })); },
+  async video(id) { if (!this.db) return this.mem.videos.get(id); const r = await this.tx('videos', 'readonly', s => s.get(id)); return r && r.blob; },
+  async remove(id) {
+    if (!this.db) { this.mem.swings.delete(id); this.mem.videos.delete(id); return; }
+    await this.tx('swings', 'readwrite', s => s.delete(id)); await this.tx('videos', 'readwrite', s => s.delete(id));
+  },
+};
+
+// ---------- 骨格検出モデル ----------
+const models = {};
+async function getModel(kind) {
+  if (models[kind]) return models[kind];
+  const fileset = await FilesetResolver.forVisionTasks(new URL('./wasm', import.meta.url).href);
+  const buf = new Uint8Array(await (await fetch(new URL(kind === 'lite' ? './pose_lite.bin' : './pose_full.bin', import.meta.url))).arrayBuffer());
+  const make = delegate => PoseLandmarker.createFromOptions(fileset, { baseOptions: { modelAssetBuffer: buf, delegate }, runningMode: 'VIDEO', numPoses: 2, minPoseDetectionConfidence: 0.4, minPosePresenceConfidence: 0.4, minTrackingConfidence: 0.4 });
+  try { models[kind] = await make('GPU'); } catch (e) { models[kind] = await make('CPU'); }
+  return models[kind];
+}
+let mpTs = 1; // detectForVideo のタイムスタンプは単調増加が必要
+
+function convertPose(list) {
+  if (!list || !list.length) return null;
+  let best = null, bestArea = -1;
+  for (const L of list) {
+    let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+    for (const p of L) { if ((p.visibility ?? 1) < VIS_MIN) continue; x0 = Math.min(x0, p.x); x1 = Math.max(x1, p.x); y0 = Math.min(y0, p.y); y1 = Math.max(y1, p.y); }
+    const a = (x1 - x0) * (y1 - y0);
+    if (a > bestArea) { bestArea = a; best = L; }
+  }
+  const out = MP.map(i => {
+    if (i == null) return null;
+    const p = best[i]; const c = p.visibility ?? 1;
+    return c < VIS_MIN ? null : [+p.x.toFixed(4), +p.y.toFixed(4), +c.toFixed(2)];
+  });
+  const mid = (a, b) => out[a] && out[b] ? [+((out[a][0] + out[b][0]) / 2).toFixed(4), +((out[a][1] + out[b][1]) / 2).toFixed(4), Math.min(out[a][2], out[b][2])] : null;
+  out[JI.neck] = mid(JI.leftShoulder, JI.rightShoulder);
+  out[JI.root] = mid(JI.leftHip, JI.rightHip);
+  return out;
+}
+
+function seek(v, t) {
+  return new Promise(res => {
+    let done = false;
+    const fin = () => { if (done) return; done = true; v.removeEventListener('seeked', onSeek); res(); };
+    const onSeek = () => {
+      if (v.requestVideoFrameCallback) { v.requestVideoFrameCallback(() => fin()); setTimeout(fin, 120); } else fin();
+    };
+    v.addEventListener('seeked', onSeek);
+    setTimeout(fin, 4000);
+    v.currentTime = t;
+  });
+}
+function waitMeta(v) {
+  return new Promise((res, rej) => {
+    if (v.readyState >= 2) return res();
+    const ok = () => { cleanup(); res(); }, ng = () => { cleanup(); rej(new Error('この動画を読み込めませんでした')); };
+    const cleanup = () => { v.removeEventListener('loadeddata', ok); v.removeEventListener('error', ng); };
+    v.addEventListener('loadeddata', ok); v.addEventListener('error', ng);
+  });
+}
+
+async function analyzeVideo(v, { start, end, fps, model }, onProgress, isCancelled) {
+  onProgress(0, '骨格検出モデルを読み込んでいます…');
+  const lm = await getModel(model);
+  await waitMeta(v);
+  const w = v.videoWidth, h = v.videoHeight;
+  const step = 1 / fps;
+  const times = [];
+  for (let t = start; t <= end + 1e-6; t += step) times.push(+t.toFixed(4));
+  const frames = [];
+  for (let k = 0; k < times.length; k++) {
+    if (isCancelled()) throw new Error('cancel');
+    await seek(v, times[k]);
+    let p = null;
+    try { p = convertPose(lm.detectForVideo(v, mpTs).landmarks); } catch (e) { p = null; }
+    mpTs += Math.max(1, Math.round(step * 1000));
+    frames.push({ t: times[k], p: p || J.map(() => null) });
+    if (k % 3 === 0) onProgress((k + 1) / times.length, `骨格を検出中… ${k + 1} / ${times.length} コマ`);
+  }
+  const good = frames.filter(f => f.p.filter(Boolean).length >= 6).length;
+  if (good < frames.length / 5) throw new Error('人物を検出できませんでした。全身が映るように撮影した動画で試してください。');
+  return { frames, w, h, fps, start, end };
+}
+
+// ---------- 局面検出（PhaseDetector.swift の移植） ----------
+function detectPhases(frames, w, h) {
+  const n = frames.length; const res = {};
+  if (n < 15 || !w || !h) return res;
+  const times = frames.map(f => f.t);
+  const raw = frames.map(f => {
+    const l = f.p[JI.leftWrist], r = f.p[JI.rightWrist];
+    if (l && r) return [(l[0] + r[0]) / 2 * w, (l[1] + r[1]) / 2 * h];
+    if (l) return [l[0] * w, l[1] * h];
+    if (r) return [r[0] * w, r[1] * h];
+    return null;
+  });
+  const known = raw.map((p, i) => p ? i : -1).filter(i => i >= 0);
+  if (known.length < 5) return res;
+  const filled = new Array(n);
+  for (let i = 0; i <= known[0]; i++) filled[i] = raw[known[0]];
+  for (let i = known[known.length - 1]; i < n; i++) filled[i] = raw[known[known.length - 1]];
+  for (let k = 0; k < known.length - 1; k++) {
+    const a = known[k], b = known[k + 1], pa = raw[a], pb = raw[b];
+    for (let i = a; i <= b; i++) { const u = (i - a) / Math.max(b - a, 1); filled[i] = [pa[0] + (pb[0] - pa[0]) * u, pa[1] + (pb[1] - pa[1]) * u]; }
+  }
+  const span = Math.max(times[n - 1] - times[0], 0.001);
+  const fps = (n - 1) / span;
+  const half = Math.max(1, Math.round(fps * 0.04));
+  const smooth = (arr, f) => arr.map((_, i) => { const lo = Math.max(0, i - half), hi = Math.min(n - 1, i + half); let s = f(); for (let j = lo; j <= hi; j++) s = add(s, arr[j]); return div(s, hi - lo + 1); });
+  const add = (s, v) => Array.isArray(v) ? [s[0] + v[0], s[1] + v[1]] : s + v;
+  const div = (s, d) => Array.isArray(s) ? [s[0] / d, s[1] / d] : s / d;
+  const pos = smooth(filled, () => [0, 0]);
+  const scale = bodyScale(frames, w, h);
+  const speed = new Array(n).fill(0);
+  for (let i = 1; i < n; i++) { const dt = Math.max(times[i] - times[i - 1], 1 / 240); speed[i] = Math.hypot(pos[i][0] - pos[i - 1][0], pos[i][1] - pos[i - 1][1]) / dt / scale; }
+  speed[0] = speed[1];
+  const sp = smooth(speed, () => 0);
+  const idxAt = t => { const i = times.findIndex(x => x >= t); return i < 0 ? n - 1 : i; };
+  let peak = 0; for (let i = 1; i < n; i++) if (sp[i] > sp[peak]) peak = i;
+  const topStart = idxAt(times[peak] - 2.0);
+  if (topStart >= peak) return res;
+  let top = topStart; for (let i = topStart; i <= peak; i++) if (pos[i][1] < pos[top][1]) top = i;
+  res.top = top;
+  let i = top;
+  while (i > 0 && sp[i] < 1.5) i--;
+  while (i > 0 && sp[i] >= 0.5) i--;
+  const address = i;
+  if (address >= top) return res;
+  res.address = address;
+  const ap = pos[address];
+  const impactEnd = Math.min(n - 1, idxAt(times[peak] + 0.3));
+  if (top + 1 > impactEnd) return res;
+  let impact = top + 1; const d = k => Math.hypot(pos[k][0] - ap[0], pos[k][1] - ap[1]);
+  for (let k = top + 1; k <= impactEnd; k++) if (d(k) < d(impact)) impact = k;
+  res.impact = impact;
+  if (impact + 1 < n) {
+    const fe = Math.max(impact + 1, Math.min(n - 1, idxAt(times[impact] + 3.0)));
+    const high = ap[1] - 0.8 * scale;
+    let fin = -1;
+    for (let k = impact + 1; k <= fe; k++) if (sp[k] < 1.0 && pos[k][1] < high) { fin = k; break; }
+    if (fin < 0) { fin = impact + 1; for (let k = impact + 1; k <= fe; k++) if (pos[k][1] < pos[fin][1]) fin = k; }
+    res.finish = fin;
+  }
+  return res;
+}
+function bodyScale(frames, w, h) {
+  const v = [];
+  for (const f of frames) { const a = f.p[JI.neck], b = f.p[JI.root]; if (a && b) v.push(Math.hypot((a[0] - b[0]) * w, (a[1] - b[1]) * h)); }
+  if (!v.length) return Math.max(h * 0.2, 1);
+  v.sort((a, b) => a - b); return Math.max(v[Math.floor(v.length / 2)], 1);
+}
+
+// ---------- 進行度（比較の同期用） ----------
+function phaseTimes(rec) {
+  const ts = PHASES.map(p => rec.phases[p] != null ? rec.frames[rec.phases[p]]?.t : null);
+  if (ts.some(t => t == null)) return null;
+  for (let i = 1; i < 4; i++) if (!(ts[i] > ts[i - 1])) return null;
+  return ts;
+}
+function timeAtProgress(rec, p) {
+  const c = Math.min(Math.max(p, 0), 3); const ts = phaseTimes(rec);
+  if (!ts) return rec.start + c / 3 * (rec.end - rec.start);
+  const k = Math.min(Math.floor(c), 2); return ts[k] + (ts[k + 1] - ts[k]) * (c - k);
+}
+function progressAtTime(rec, t) {
+  const ts = phaseTimes(rec);
+  if (!ts) { const d = rec.end - rec.start; return d > 0 ? Math.min(Math.max((t - rec.start) / d * 3, 0), 3) : 0; }
+  if (t <= ts[0]) return 0; if (t >= ts[3]) return 3;
+  for (let k = 0; k < 3; k++) if (t <= ts[k + 1]) return k + (t - ts[k]) / (ts[k + 1] - ts[k]);
+  return 3;
+}
+function frameIndexAt(rec, t) {
+  const f = rec.frames; let lo = 0, hi = f.length - 1;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (f[m].t < t) lo = m + 1; else hi = m; }
+  if (lo > 0 && Math.abs(f[lo - 1].t - t) < Math.abs(f[lo].t - t)) lo--;
+  return lo;
+}
+
+// ---------- 指標（SwingMetrics.swift の移植） ----------
+const lead = h => h === 'right' ? 'left' : 'right';
+const trail = h => h === 'right' ? 'right' : 'left';
+const sideLabel = s => s === 'left' ? '左' : '右';
+function geo(frame, w, h) {
+  const pt = j => { const p = frame.p[JI[j]]; return p ? [p[0] * w, p[1] * h] : null; };
+  const mid = (a, b) => { const p = pt(a), q = pt(b); return p && q ? [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2] : null; };
+  const g = {
+    pt, mid,
+    hip: () => mid('leftHip', 'rightHip') || pt('root'),
+    sh: () => pt('neck') || mid('leftShoulder', 'rightShoulder'),
+    head: () => pt('nose') || mid('leftEar', 'rightEar') || mid('leftEye', 'rightEye'),
+    torso() { const a = g.hip(), b = g.sh(); return a && b ? Math.hypot(a[0] - b[0], a[1] - b[1]) : null; },
+    spine() { const a = g.hip(), b = g.sh(); if (!a || !b) return null; const dy = a[1] - b[1]; if (dy <= 0) return null; return Math.atan2(Math.abs(b[0] - a[0]), dy) * 180 / Math.PI; },
+    tilt(l, t) { const p = pt(l), q = pt(t); if (!p || !q) return null; const dx = Math.abs(p[0] - q[0]), dy = p[1] - q[1]; if (dx + Math.abs(dy) <= 1) return null; return Math.atan2(dy, dx) * 180 / Math.PI; },
+    angle(a, b, c) { const pa = pt(a), pb = pt(b), pc = pt(c); if (!pa || !pb || !pc) return null; const v1 = [pa[0] - pb[0], pa[1] - pb[1]], v2 = [pc[0] - pb[0], pc[1] - pb[1]]; const n1 = Math.hypot(...v1), n2 = Math.hypot(...v2); if (n1 <= 1 || n2 <= 1) return null; return Math.acos(Math.max(-1, Math.min(1, (v1[0] * v2[0] + v1[1] * v2[1]) / (n1 * n2)))) * 180 / Math.PI; },
+    dist(a, b) { const p = pt(a), q = pt(b); return p && q ? Math.hypot(p[0] - q[0], p[1] - q[1]) : null; },
+  };
+  return g;
+}
+function keyMetrics(rec, idx) {
+  const f = rec.frames[idx]; if (!f) return {};
+  const ai = rec.phases.address != null && rec.frames[rec.phases.address] ? rec.phases.address : 0;
+  const g = geo(f, rec.w, rec.h), a = geo(rec.frames[ai], rec.w, rec.h);
+  const L = lead(rec.hand), T = trail(rec.hand); const m = {};
+  m.spine = g.spine(); const s0 = a.spine(); if (m.spine != null && s0 != null) m.spineChange = m.spine - s0;
+  const scale = a.torso() || g.torso();
+  const hp = g.head(), h0 = a.head();
+  if (scale > 1 && hp && h0) { m.headX = (hp[0] - h0[0]) / scale * 100; m.headY = (h0[1] - hp[1]) / scale * 100; }
+  m.shTilt = g.tilt(L + 'Shoulder', T + 'Shoulder'); m.hipTilt = g.tilt(L + 'Hip', T + 'Hip');
+  m.leadElbow = g.angle(L + 'Shoulder', L + 'Elbow', L + 'Wrist');
+  m.leadKnee = g.angle(L + 'Hip', L + 'Knee', L + 'Ankle'); m.trailKnee = g.angle(T + 'Hip', T + 'Knee', T + 'Ankle');
+  if (rec.angle === 'faceOn') {
+    const turn = (w1, w0) => w1 != null && w0 > 1 ? Math.acos(Math.min(Math.max(w1 / w0, 0), 1)) * 180 / Math.PI : null;
+    m.shTurn = turn(g.dist('leftShoulder', 'rightShoulder'), a.dist('leftShoulder', 'rightShoulder'));
+    m.hipTurn = turn(g.dist('leftHip', 'rightHip'), a.dist('leftHip', 'rightHip'));
+    const hc = g.hip(), hc0 = a.hip(); if (scale > 1 && hc && hc0) m.sway = (hc[0] - hc0[0]) / scale * 100;
+  }
+  if (m.headX != null) m.headTotal = Math.hypot(m.headX, m.headY);
+  return m;
+}
+const F = {
+  deg: v => v == null ? '—' : `${Math.round(v)}°`,
+  sdeg: v => v == null ? '—' : `${v >= 0 ? '+' : '−'}${Math.abs(Math.round(v))}°`,
+  spct: v => v == null ? '—' : `${v >= 0 ? '+' : '−'}${Math.abs(Math.round(v))}%`,
+  sec: v => `${v.toFixed(2)}秒`,
+  head: m => m.headX == null ? '—' : `左右${F.spct(m.headX)} / 上下${F.spct(m.headY)}`,
+};
+function tempo(rec) {
+  const t = i => rec.phases[i] != null ? rec.frames[rec.phases[i]]?.t : null;
+  const a = t('address'), tp = t('top'), im = t('impact');
+  if (a == null || tp == null || im == null || !(tp > a) || !(im > tp)) return null;
+  return { back: tp - a, down: im - tp, ratio: (tp - a) / (im - tp) };
+}
+function frameItems(rec, idx) {
+  const m = keyMetrics(rec, idx), Ls = sideLabel(lead(rec.hand)), Ts = sideLabel(trail(rec.hand)), dtl = rec.angle === 'dtl';
+  const it = [
+    [dtl ? '前傾角' : '体の左右の傾き', F.deg(m.spine), m.spineChange != null ? `アドレス比 ${F.sdeg(m.spineChange)}` : '腰と首を結ぶ線の傾き'],
+    ['頭の移動', F.head(m), 'アドレス時から（体幹の長さ比、＋は画面右・上）'],
+    ['肩の傾き', F.sdeg(m.shTilt), `＋は${Ls}肩が下`], ['腰の傾き', F.sdeg(m.hipTilt), `＋は${Ls}腰が下`],
+    [`${Ls}腕の肘の角度`, F.deg(m.leadElbow), '180°で真っすぐ'], [`${Ls}膝の角度`, F.deg(m.leadKnee), ''], [`${Ts}膝の角度`, F.deg(m.trailKnee), ''],
+  ];
+  if (!dtl) it.push(['肩の回転（推定）', F.deg(m.shTurn), '肩幅の見かけの変化から推定'], ['腰の回転（推定）', F.deg(m.hipTurn), '腰幅の見かけの変化から推定'], ['腰の左右移動', F.spct(m.sway), 'アドレス時から（＋は画面右）']);
+  return it.map(([t, v, d]) => ({ t, v, d, lv: '' }));
+}
+function summary(rec) {
+  const Ls = sideLabel(lead(rec.hand)), dtl = rec.angle === 'dtl'; const adv = [], secs = [];
+  const missing = PHASES.filter(p => rec.phases[p] == null);
+  if (missing.length) adv.push([`${missing.map(p => PHASE_LABEL[p]).join('・')}を自動検出できませんでした。該当するコマに合わせて「局面を設定」から設定してください。`, 'caution']);
+  else if (!phaseTimes(rec)) adv.push(['局面の順番が正しくありません。「局面を設定」から設定し直してください。', 'caution']);
+  const tp = tempo(rec);
+  if (tp) {
+    if (tp.ratio < 2.3) adv.push([`テンポ比が ${tp.ratio.toFixed(1)}:1 で、バックスイングが速めです。3:1 前後が目安とされています。`, 'caution']);
+    else if (tp.ratio > 4) adv.push([`テンポ比が ${tp.ratio.toFixed(1)}:1 で、ダウンスイングがゆっくりめです。`, 'caution']);
+    else adv.push([`テンポ比 ${tp.ratio.toFixed(1)}:1 は目安（3:1前後）の範囲です。`, 'good']);
+  }
+  if (rec.phases.top != null) {
+    const m = keyMetrics(rec, rec.phases.top); const it = [];
+    let el = '';
+    if (m.leadElbow != null) { el = m.leadElbow < 150 ? 'caution' : 'good'; if (m.leadElbow < 150) adv.push([`トップで${Ls}腕の肘が曲がり気味です（${F.deg(m.leadElbow)}）。`, 'caution']); }
+    it.push({ t: `${Ls}腕の肘の角度`, v: F.deg(m.leadElbow), d: '150°以上が目安', lv: el }, { t: '頭の移動', v: F.head(m), d: 'アドレス時から', lv: '' });
+    if (dtl) it.push({ t: '前傾角の変化', v: F.sdeg(m.spineChange), d: 'アドレス比', lv: '' });
+    else {
+      it.push({ t: '肩の回転（推定）', v: F.deg(m.shTurn), d: '', lv: '' }, { t: '腰の回転（推定）', v: F.deg(m.hipTurn), d: '', lv: '' });
+      if (m.shTurn != null && m.hipTurn != null) it.push({ t: '捻転差（肩−腰）', v: F.deg(m.shTurn - m.hipTurn), d: '推定', lv: '' });
+      let sl = ''; if (m.sway != null && Math.abs(m.sway) > 15) { sl = 'caution'; adv.push(['バックスイングで腰が左右に大きく動いています（スウェーの傾向）。', 'caution']); }
+      it.push({ t: '腰の左右移動', v: F.spct(m.sway), d: 'アドレス時から', lv: sl });
+    }
+    secs.push(['トップ', it]);
+  }
+  if (rec.phases.impact != null) {
+    const m = keyMetrics(rec, rec.phases.impact); const it = [];
+    if (dtl) {
+      let lv = '';
+      if (m.spineChange != null) {
+        lv = 'good';
+        if (m.spineChange < -5) { lv = 'caution'; adv.push([`インパクトで前傾が${F.deg(-m.spineChange)}起きています（起き上がりの傾向）。`, 'caution']); }
+        else if (m.spineChange > 5) { lv = 'caution'; adv.push([`インパクトで前傾がアドレスより${F.deg(m.spineChange)}深くなっています。`, 'caution']); }
+      }
+      it.push({ t: '前傾角の変化', v: F.sdeg(m.spineChange), d: 'アドレス比（±5°以内が目安）', lv });
+    } else it.push({ t: '腰の左右移動', v: F.spct(m.sway), d: 'アドレス時から', lv: '' }, { t: '肩の傾き', v: F.sdeg(m.shTilt), d: `＋は${Ls}肩が下`, lv: '' });
+    let hl = ''; if (m.headTotal != null) { hl = m.headTotal > 15 ? 'caution' : 'good'; if (m.headTotal > 15) adv.push(['インパクトまでの頭の移動が大きめです。', 'caution']); }
+    it.push({ t: '頭の移動', v: F.head(m), d: 'アドレス時から（15%以内が目安）', lv: hl }, { t: `${Ls}膝の角度`, v: F.deg(m.leadKnee), d: '', lv: '' });
+    secs.push(['インパクト', it]);
+  }
+  if (adv.length && !adv.some(a => a[1] === 'caution')) adv.push(['チェック項目で大きな崩れは見られません（目安）。', 'good']);
+  return { tp, adv, secs };
+}
+function compareRows(a, b, phase) {
+  const ma = a.phases[phase] != null ? keyMetrics(a, a.phases[phase]) : {}, mb = b.phases[phase] != null ? keyMetrics(b, b.phases[phase]) : {};
+  const dtl = a.angle === 'dtl';
+  const rows = [[dtl ? '前傾角' : '体の左右の傾き', 'spine', F.deg], ['傾きの変化（アドレス比）', 'spineChange', F.sdeg], ['頭の移動（左右）', 'headX', F.spct], ['頭の移動（上下）', 'headY', F.spct], ['肩の傾き', 'shTilt', F.sdeg], ['リード腕の肘', 'leadElbow', F.deg], ['リード膝', 'leadKnee', F.deg]];
+  if (!dtl) rows.push(['肩の回転（推定）', 'shTurn', F.deg], ['腰の回転（推定）', 'hipTurn', F.deg], ['腰の左右移動', 'sway', F.spct]);
+  return rows.map(([t, k, f]) => [t, f(ma[k]), f(mb[k])]);
+}
+
+// ---------- 描画 ----------
+function fitStage(stage, w, h, maxVh = 58) {
+  const ar = w / h;
+  stage.style.aspectRatio = `${w} / ${h}`;
+  stage.style.maxWidth = `min(100%, ${(maxVh * ar).toFixed(2)}vh)`;
+  stage.style.margin = '0 auto';
+}
+function prepCanvas(cv) {
+  const r = cv.getBoundingClientRect(), d = window.devicePixelRatio || 1;
+  const W = Math.round(r.width * d), H = Math.round(r.height * d);
+  if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
+  const c = cv.getContext('2d'); c.setTransform(d, 0, 0, d, 0, 0); c.clearRect(0, 0, r.width, r.height);
+  return { c, W: r.width, H: r.height };
+}
+function drawSkeleton(c, p, W, H, { alpha = 1, colorL = '#5ec8f2', colorR = '#ff9b4a', width = 3 } = {}) {
+  c.save(); c.globalAlpha = alpha; c.lineWidth = width; c.lineCap = 'round';
+  for (const [a, b] of BONES) {
+    const pa = p[JI[a]], pb = p[JI[b]]; if (!pa || !pb) continue;
+    c.strokeStyle = a.startsWith('left') && b.startsWith('left') ? colorL : a.startsWith('right') && b.startsWith('right') ? colorR : '#eef3ea';
+    c.beginPath(); c.moveTo(pa[0] * W, pa[1] * H); c.lineTo(pb[0] * W, pb[1] * H); c.stroke();
+  }
+  c.fillStyle = '#fff';
+  for (const q of p) if (q) { c.beginPath(); c.arc(q[0] * W, q[1] * H, width + 0.5, 0, Math.PI * 2); c.fill(); }
+  c.restore();
+}
+function handPoint(p) {
+  const l = p[JI.leftWrist], r = p[JI.rightWrist];
+  if (l && r) return [(l[0] + r[0]) / 2, (l[1] + r[1]) / 2]; return l || r || null;
+}
+function drawTrail(c, rec, idx, W, H) {
+  c.save(); c.strokeStyle = '#f5d33c'; c.lineWidth = 2.5; c.lineJoin = 'round'; c.beginPath(); let on = false;
+  const from = rec.phases.address != null && rec.phases.address < idx ? rec.phases.address : 0;
+  for (let i = from; i <= idx; i++) { const h = handPoint(rec.frames[i].p); if (!h) continue; if (!on) { c.moveTo(h[0] * W, h[1] * H); on = true; } else c.lineTo(h[0] * W, h[1] * H); }
+  c.stroke(); c.restore();
+}
+function drawGuide(c, rec, W, H) {
+  const ai = rec.phases.address; if (ai == null) return; const p = rec.frames[ai].p;
+  const g = geo(rec.frames[ai], 1, 1); const hip = g.hip(), sh = g.sh(), hd = g.head();
+  c.save(); c.setLineDash([6, 6]); c.strokeStyle = 'rgba(255,255,255,.8)'; c.lineWidth = 2;
+  if (hip && sh) { const dx = sh[0] - hip[0], dy = sh[1] - hip[1]; c.beginPath(); c.moveTo((hip[0] - dx * 0.3) * W, (hip[1] - dy * 0.3) * H); c.lineTo((sh[0] + dx * 0.6) * W, (sh[1] + dy * 0.6) * H); c.stroke(); }
+  if (hd && hip && sh) { const r = Math.hypot((sh[0] - hip[0]) * W, (sh[1] - hip[1]) * H) * 0.22; c.beginPath(); c.arc(hd[0] * W, hd[1] * H, r, 0, Math.PI * 2); c.stroke(); }
+  c.restore(); void p;
+}
+function label(c, text, x, y) {
+  c.save(); c.font = '700 14px system-ui,sans-serif'; const w = c.measureText(text).width + 12;
+  c.fillStyle = 'rgba(0,0,0,.7)'; c.fillRect(x, y - 20, w, 22); c.fillStyle = '#f5d33c'; c.fillText(text, x + 6, y - 4); c.restore();
+}
+function drawShapes(c, shapes, W, H, rec) {
+  const P = q => [q[0] * W, q[1] * H];
+  const px = q => [q[0] * rec.w, q[1] * rec.h]; // 角度は動画のピクセルで計算
+  c.save(); c.lineWidth = 3; c.strokeStyle = '#f5d33c'; c.fillStyle = '#f5d33c'; c.lineCap = 'round';
+  for (const s of shapes) {
+    const pts = s.pts.map(P);
+    if (s.type === 'line' && pts.length === 2) {
+      c.beginPath(); c.moveTo(...pts[0]); c.lineTo(...pts[1]); c.stroke();
+      const a = px(s.pts[0]), b = px(s.pts[1]); const ang = Math.atan2(Math.abs(b[0] - a[0]), Math.abs(b[1] - a[1])) * 180 / Math.PI;
+      if (Math.hypot(b[0] - a[0], b[1] - a[1]) > 8) label(c, `鉛直から${Math.round(ang)}°`, (pts[0][0] + pts[1][0]) / 2 + 6, (pts[0][1] + pts[1][1]) / 2);
+    } else if (s.type === 'circle' && pts.length === 2) {
+      c.beginPath(); c.arc(...pts[0], Math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]), 0, Math.PI * 2); c.stroke();
+      c.beginPath(); c.arc(...pts[0], 3, 0, Math.PI * 2); c.fill();
+    } else if (s.type === 'angle') {
+      c.beginPath(); c.moveTo(...pts[0]); for (const q of pts.slice(1)) c.lineTo(...q); c.stroke();
+      for (const q of pts) { c.beginPath(); c.arc(...q, 4, 0, Math.PI * 2); c.fill(); }
+      if (pts.length === 3) {
+        const A = px(s.pts[0]), B = px(s.pts[1]), C = px(s.pts[2]);
+        const v1 = [A[0] - B[0], A[1] - B[1]], v2 = [C[0] - B[0], C[1] - B[1]];
+        const n = Math.hypot(...v1) * Math.hypot(...v2);
+        if (n > 0) { const ang = Math.acos(Math.max(-1, Math.min(1, (v1[0] * v2[0] + v1[1] * v2[1]) / n))) * 180 / Math.PI; label(c, `${Math.round(ang)}°`, pts[1][0] + 8, pts[1][1] - 6); }
+      }
+    } else if (s.type === 'free' && pts.length > 1) {
+      c.beginPath(); c.moveTo(...pts[0]); for (const q of pts.slice(1)) c.lineTo(...q); c.stroke();
+    }
+  }
+  c.restore();
+}
+
+// ---------- 画面遷移 ----------
+function show(id) { $$('.view').forEach(v => v.classList.toggle('show', v.id === id)); window.scrollTo(0, 0); }
+function sheet(title, sub, buttons) {
+  $('#sheet-title').textContent = title; $('#sheet-sub').textContent = sub || '';
+  const g = $('#sheet-grid'); g.innerHTML = '';
+  for (const b of buttons) { const el = document.createElement('button'); el.textContent = b.label; if (b.cls) el.className = b.cls; el.onclick = () => { closeSheet(); b.fn(); }; g.appendChild(el); }
+  $('#sheet').classList.add('show');
+}
+function closeSheet() { $('#sheet').classList.remove('show'); }
+$('#sheet-close').onclick = closeSheet;
+$('#sheet').addEventListener('click', e => { if (e.target.id === 'sheet') closeSheet(); });
+$$('[data-back]').forEach(b => b.onclick = () => { leaveCurrent(); goHome(); });
+let leaveHook = null;
+function leaveCurrent() { if (leaveHook) { leaveHook(); leaveHook = null; } }
+const urls = [];
+function blobURL(b) { const u = URL.createObjectURL(b); urls.push(u); return u; }
+function freeURLs() { while (urls.length) URL.revokeObjectURL(urls.pop()); }
+$$('[data-seg]').forEach(seg => seg.addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return; $$('button', seg).forEach(x => x.classList.toggle('on', x === b));
+}));
+const segVal = name => $(`[data-seg="${name}"] button.on`).dataset.v;
+
+// ---------- 一覧 ----------
+let compareMode = false, picked = [];
+async function goHome() {
+  freeURLs(); show('v-home');
+  const list = (await Store.all()).sort((a, b) => b.createdAt - a.createdAt);
+  const el = $('#swing-list');
+  if (!list.length) {
+    el.innerHTML = `<div class="empty"><svg viewBox="0 0 140 140" aria-hidden="true"><ellipse cx="70" cy="122" rx="46" ry="8" fill="#1d3124"/><line x1="70" y1="120" x2="70" y2="28" stroke="#eef3ea" stroke-width="3"/><path d="M70 28 L108 40 L70 54 Z" fill="#f5d33c"/><circle cx="38" cy="116" r="6" fill="#eef3ea"/></svg><b>まだスイングがありません</b><p class="mute">右上の「＋ 動画」から、写真に保存したスイング動画を選んでください。</p></div>`;
+  } else {
+    el.innerHTML = list.map(r => `<div class="card" data-id="${esc(r.id)}">${compareMode ? `<input type="checkbox" ${picked.includes(r.id) ? 'checked' : ''} aria-label="比較に選ぶ">` : ''}${r.thumb ? `<img src="${esc(r.thumb)}" alt="" style="width:56px;height:56px;object-fit:cover;border-radius:10px">` : ''}<div class="grow"><div class="t">${esc(r.title)}</div><div class="mute">${esc(new Date(r.createdAt).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }))} · ${r.hand === 'right' ? '右打ち' : '左打ち'} · ${r.angle === 'dtl' ? '後方' : '正面'}${tempo(r) ? ` · テンポ ${tempo(r).ratio.toFixed(1)}:1` : ''}</div></div><span class="mute">›</span></div>`).join('');
+  }
+  $('#compare-hint').style.display = compareMode ? 'block' : 'none';
+  $('#btn-compare-mode').classList.toggle('on', compareMode);
+  $('#btn-compare-go').disabled = picked.length !== 2;
+  if (!Store.persistent) $('#storage-note').textContent = 'この表示環境では保存ができないため、ページを閉じると解析結果は消えます。動画と解析結果は外部には送信しません。';
+}
+$('#swing-list').addEventListener('click', async e => {
+  const card = e.target.closest('.card'); if (!card) return; const id = card.dataset.id;
+  if (compareMode) {
+    picked = picked.includes(id) ? picked.filter(x => x !== id) : [...picked, id].slice(-2);
+    goHome(); return;
+  }
+  const rec = (await Store.all()).find(r => r.id === id); if (rec) openAnalysis(rec);
+});
+$('#btn-compare-mode').onclick = () => { compareMode = !compareMode; picked = []; goHome(); };
+$('#btn-compare-go').onclick = async () => {
+  const all = await Store.all(); const a = all.find(r => r.id === picked[0]), b = all.find(r => r.id === picked[1]);
+  if (a && b) { compareMode = false; picked = []; openCompare(a, b); }
+};
+
+// ---------- 取り込み ----------
+let importFile = null, cancelFlag = false, analyzing = false;
+$('#file-input').addEventListener('change', e => {
+  const f = e.target.files[0]; e.target.value = ''; if (!f) return; openImport(f);
+});
+function openImport(file) {
+  freeURLs(); importFile = file; show('v-import');
+  const v = $('#import-video'); v.src = blobURL(file);
+  $('#imp-title').value = `スイング ${new Date().toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}`;
+  $('#imp-progress').style.display = 'none'; $('#btn-analyze').disabled = false;
+  v.onloadedmetadata = () => {
+    fitStage($('#import-stage'), v.videoWidth || 9, v.videoHeight || 16, 42);
+    const d = v.duration || 0; for (const id of ['#trim-start', '#trim-end']) { $(id).max = d.toFixed(2); }
+    $('#trim-start').value = 0; $('#trim-end').value = d.toFixed(2); trimLabels();
+    if (d > 15) toast('長い動画です。スイング部分だけに範囲を絞ると速く正確になります。', 4000);
+  };
+}
+function trimLabels() {
+  let s = +$('#trim-start').value, e = +$('#trim-end').value;
+  if (e - s < 0.5) { if (document.activeElement === $('#trim-start')) s = Math.max(0, e - 0.5); else e = Math.min(+$('#trim-end').max, s + 0.5); $('#trim-start').value = s; $('#trim-end').value = e; }
+  $('#trim-start-l').textContent = F.sec(s); $('#trim-end-l').textContent = F.sec(e);
+}
+for (const id of ['#trim-start', '#trim-end']) $(id).addEventListener('input', e => { trimLabels(); const v = $('#import-video'); v.currentTime = +e.target.value; });
+$('#btn-cancel').onclick = () => { cancelFlag = true; };
+$('#btn-analyze').onclick = async () => {
+  if (analyzing || !importFile) return;
+  const v = $('#import-video');
+  analyzing = true; cancelFlag = false;
+  $('#btn-analyze').disabled = true; $('#btn-cancel').style.display = ''; $('#imp-progress').style.display = 'block';
+  const prog = (r, s) => { $('#imp-bar').style.width = `${Math.round(r * 100)}%`; $('#imp-status').textContent = s; };
+  try {
+    try { await v.play(); v.pause(); } catch (e) { /* iOS で読み込みを促す */ }
+    await waitMeta(v);
+    const start = +$('#trim-start').value, end = Math.min(+$('#trim-end').value, (v.duration || 0) - 0.01);
+    const t0 = performance.now();
+    const an = await analyzeVideo(v, { start, end, fps: +segVal('fps'), model: segVal('model') }, prog, () => cancelFlag);
+    prog(1, '局面を検出しています…');
+    const phases = detectPhases(an.frames, an.w, an.h);
+    const rec = { id: (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random()), createdAt: Date.now(), title: $('#imp-title').value.trim() || 'スイング', hand: segVal('hand'), angle: segVal('angle'), ...an, phases, autoPhases: { ...phases }, shapes: [], thumb: null };
+    const ti = phases.top ?? phases.address ?? 0;
+    await seek(v, rec.frames[ti].t);
+    try { const c = document.createElement('canvas'); const s = 120 / Math.max(an.w, an.h); c.width = Math.round(an.w * s); c.height = Math.round(an.h * s); c.getContext('2d').drawImage(v, 0, 0, c.width, c.height); rec.thumb = c.toDataURL('image/jpeg', 0.7); } catch (e) { rec.thumb = null; }
+    await Store.putVideo(rec.id, importFile); await Store.put(rec);
+    toast(`解析が終わりました（${((performance.now() - t0) / 1000).toFixed(0)}秒）`);
+    openAnalysis(rec);
+  } catch (e) {
+    if (e.message === 'cancel') toast('キャンセルしました'); else { console.error(e); toast(e.message || '解析に失敗しました', 5000); }
+    $('#imp-progress').style.display = 'none';
+  } finally {
+    analyzing = false; $('#btn-analyze').disabled = false; $('#btn-cancel').style.display = 'none';
+  }
+};
+
+// ---------- 分析 ----------
+const A = { rec: null, idx: 0, tool: 'none', draft: null, layers: { skel: true, trail: true, guide: true }, tab: 'summary', raf: 0 };
+async function openAnalysis(rec) {
+  leaveCurrent(); freeURLs(); A.rec = rec; A.idx = rec.phases.address ?? 0; A.draft = null; setTool('none');
+  show('v-analysis'); $('#an-title').textContent = rec.title;
+  const v = $('#an-video'); const blob = await Store.video(rec.id);
+  if (!blob) { toast('動画が見つかりません'); goHome(); return; }
+  v.src = blobURL(blob); v.playbackRate = +$('#an-rate').value;
+  fitStage($('#an-stage'), rec.w, rec.h);
+  $('#an-scrub').max = rec.frames.length - 1;
+  renderPhaseChips(); renderMetrics();
+  try { await waitMeta(v); } catch (e) { toast(e.message); }
+  await gotoFrame(A.idx);
+  leaveHook = () => { v.pause(); cancelAnimationFrame(A.raf); };
+}
+async function gotoFrame(i) {
+  const rec = A.rec; A.idx = Math.max(0, Math.min(rec.frames.length - 1, i));
+  const v = $('#an-video'); v.pause(); $('#an-play').textContent = '再生';
+  $('#an-scrub').value = A.idx; drawAnalysis(); updateTime();
+  await seek(v, rec.frames[A.idx].t); drawAnalysis();
+  if (A.tab === 'frame') renderMetrics();
+}
+function updateTime() { const r = A.rec; $('#an-time').textContent = `${F.sec(r.frames[A.idx].t - r.start)} · ${A.idx + 1}/${r.frames.length}`; }
+function drawAnalysis() {
+  const rec = A.rec; if (!rec) return; const { c, W, H } = prepCanvas($('#an-canvas'));
+  const f = rec.frames[A.idx];
+  if (A.layers.guide) drawGuide(c, rec, W, H);
+  if (A.layers.trail) drawTrail(c, rec, A.idx, W, H);
+  if (A.layers.skel) drawSkeleton(c, f.p, W, H);
+  const d = A.draft && A.draft.preview ? { ...A.draft, pts: [...A.draft.pts, A.draft.preview] } : A.draft;
+  drawShapes(c, rec.shapes.concat(d ? [d] : []), W, H, rec);
+}
+function renderPhaseChips() {
+  const rec = A.rec;
+  $('#an-phases').innerHTML = PHASES.map(p => `<button data-ph="${p}" ${rec.phases[p] == null ? 'disabled' : ''}>${PHASE_LABEL[p]}${rec.phases[p] != null ? ` ${F.sec(rec.frames[rec.phases[p]].t - rec.start)}` : ''}</button>`).join('') + `<button id="ph-set">局面を設定</button>`;
+}
+$('#an-phases').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  if (b.dataset.ph) { gotoFrame(A.rec.phases[b.dataset.ph]); return; }
+  if (b.id === 'ph-set') {
+    sheet('表示中のコマを局面に設定', `${F.sec(A.rec.frames[A.idx].t - A.rec.start)} のコマ`, [
+      ...PHASES.map(p => ({ label: PHASE_LABEL[p], fn: () => setPhase(p, A.idx) })),
+      { label: '自動検出に戻す', fn: () => { A.rec.phases = { ...A.rec.autoPhases }; savePhases(); } },
+      { label: '検出をやり直す', fn: () => { A.rec.phases = detectPhases(A.rec.frames, A.rec.w, A.rec.h); A.rec.autoPhases = { ...A.rec.phases }; savePhases(); } },
+    ]);
+  }
+});
+function setPhase(p, i) { A.rec.phases = { ...A.rec.phases, [p]: i }; savePhases(); toast(`${PHASE_LABEL[p]}を設定しました`); }
+async function savePhases() { await Store.put(A.rec); renderPhaseChips(); renderMetrics(); drawAnalysis(); }
+$('#an-prev').onclick = () => gotoFrame(A.idx - 1);
+$('#an-next').onclick = () => gotoFrame(A.idx + 1);
+$('#an-scrub').addEventListener('input', e => gotoFrame(+e.target.value));
+$('#an-rate').onchange = e => { $('#an-video').playbackRate = +e.target.value; };
+$('#an-play').onclick = async () => {
+  const v = $('#an-video'), rec = A.rec;
+  if (!v.paused) { v.pause(); $('#an-play').textContent = '再生'; return; }
+  if (A.idx >= rec.frames.length - 1) await seek(v, rec.frames[0].t);
+  v.playbackRate = +$('#an-rate').value;
+  try { await v.play(); } catch (e) { toast('再生できませんでした'); return; }
+  $('#an-play').textContent = '停止';
+  const endT = rec.frames[rec.frames.length - 1].t;
+  const loop = () => {
+    if (v.paused) return;
+    if (v.currentTime >= endT) { v.pause(); A.idx = rec.frames.length - 1; $('#an-play').textContent = '再生'; }
+    else A.idx = frameIndexAt(rec, v.currentTime);
+    $('#an-scrub').value = A.idx; drawAnalysis(); updateTime();
+    A.raf = requestAnimationFrame(loop);
+  };
+  A.raf = requestAnimationFrame(loop);
+};
+$('#an-layers').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return; const k = b.dataset.layer; A.layers[k] = !A.layers[k]; b.classList.toggle('on', A.layers[k]); drawAnalysis();
+});
+$$('#v-analysis .tabs button').forEach(b => b.onclick = () => { A.tab = b.dataset.tab; $$('#v-analysis .tabs button').forEach(x => x.classList.toggle('on', x === b)); renderMetrics(); });
+function itemHTML(i) { return `<div class="mi"><div><div>${esc(i.t)}</div>${i.d ? `<div class="d">${esc(i.d)}</div>` : ''}</div><div class="v ${i.lv}">${esc(i.v)}</div></div>`; }
+function renderMetrics() {
+  const rec = A.rec, el = $('#an-metrics');
+  if (A.tab === 'frame') { el.innerHTML = `<p class="mute">${F.sec(rec.frames[A.idx].t - rec.start)} のコマ（2Dの見かけの値）</p>` + frameItems(rec, A.idx).map(itemHTML).join(''); return; }
+  const s = summary(rec);
+  el.innerHTML = (s.tp ? `<div class="tempo"><div><span class="mute">バック</span><b>${s.tp.back.toFixed(2)}</b><span class="mute">秒</span></div><div><span class="mute">ダウン</span><b>${s.tp.down.toFixed(2)}</b><span class="mute">秒</span></div><div><span class="mute">テンポ比</span><b>${s.tp.ratio.toFixed(1)}</b><span class="mute">: 1</span></div></div>` : '')
+    + s.adv.map(([t, lv]) => `<div class="adv ${lv}">${esc(t)}</div>`).join('')
+    + s.secs.map(([t, items]) => `<h3>${esc(t)}</h3>` + items.map(itemHTML).join('')).join('')
+    + `<p class="mute" style="margin-top:16px">数値はカメラの位置や服装で変わる2Dの見かけの値です。同じ条件で撮った過去の自分との比較に向いています。</p>`;
+}
+$('#btn-delete').onclick = () => sheet('このスイングを削除しますか？', '動画と解析結果が消えます。元に戻せません。', [
+  { label: '削除する', cls: 'primary', fn: async () => { await Store.remove(A.rec.id); leaveCurrent(); goHome(); toast('削除しました'); } },
+]);
+
+// 描画ツール
+function setTool(t) {
+  A.tool = t; A.draft = null; $$('#an-tools [data-tool]').forEach(b => b.classList.toggle('on', b.dataset.tool === t));
+  if (A.rec) drawAnalysis();
+}
+$('#an-tools').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  if (b.dataset.tool) { setTool(b.dataset.tool); if (b.dataset.tool === 'angle') toast('3点をタップ：端 → 頂点 → 端'); return; }
+  if (b.id === 'tool-undo') { A.rec.shapes.pop(); Store.put(A.rec); drawAnalysis(); }
+  if (b.id === 'tool-clear') { A.rec.shapes = []; Store.put(A.rec); drawAnalysis(); }
+});
+const cvA = $('#an-canvas');
+const norm = (e, cv) => { const r = cv.getBoundingClientRect(); return [(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height]; };
+let drag = null;
+cvA.addEventListener('pointerdown', e => {
+  e.preventDefault(); cvA.setPointerCapture(e.pointerId); const p = norm(e, cvA);
+  if (A.tool === 'none') { drag = { x: e.clientX, idx: A.idx }; return; }
+  if (A.tool === 'angle') { if (!A.draft) A.draft = { type: 'angle', pts: [p] }; else A.draft.pts.push(p); A.draft.preview = null; }
+  else if (A.tool === 'free') A.draft = { type: 'free', pts: [p] };
+  else A.draft = { type: A.tool, pts: [p, p] };
+  drawAnalysis();
+});
+cvA.addEventListener('pointermove', e => {
+  if (A.tool === 'none') {
+    if (!drag) return; const di = Math.round((e.clientX - drag.x) / 10); const ni = Math.max(0, Math.min(A.rec.frames.length - 1, drag.idx + di));
+    if (ni !== A.idx) { A.idx = ni; $('#an-scrub').value = ni; drawAnalysis(); updateTime(); const v = $('#an-video'); v.pause(); if (!v.seeking) v.currentTime = A.rec.frames[ni].t; }
+    return;
+  }
+  if (!A.draft || !e.buttons && e.pointerType === 'mouse' && A.tool !== 'angle') return;
+  const p = norm(e, cvA);
+  if (A.tool === 'angle') { A.draft.preview = p; drawAnalysis(); return; }
+  if (A.tool === 'free') { if (e.buttons || e.pointerType !== 'mouse') A.draft.pts.push(p); }
+  else A.draft.pts[A.draft.pts.length - 1] = p;
+  drawAnalysis();
+});
+cvA.addEventListener('pointerup', e => {
+  if (A.tool === 'none') { if (drag) { const i = A.idx; drag = null; gotoFrame(i); } return; }
+  if (!A.draft) return; const p = norm(e, cvA); const d = A.draft;
+  if (d.type === 'angle') { if (d.pts.length < 3) { d.preview = null; drawAnalysis(); return; } delete d.preview; }
+  else if (d.type !== 'free') d.pts[1] = p;
+  const tiny = d.type !== 'free' && d.type !== 'angle' && Math.hypot(d.pts[1][0] - d.pts[0][0], d.pts[1][1] - d.pts[0][1]) < 0.01;
+  if (!tiny) { A.rec.shapes.push(d); Store.put(A.rec); }
+  A.draft = null; drawAnalysis();
+});
+
+// ---------- 比較 ----------
+const C = { a: null, b: null, p: 0, raf: 0, overlay: false, phase: 'top', busyB: false };
+async function openCompare(a, b) {
+  leaveCurrent(); freeURLs(); C.a = a; C.b = b; C.p = 0; show('v-compare');
+  const va = $('#cmp-va'), vb = $('#cmp-vb');
+  const [ba, bb] = await Promise.all([Store.video(a.id), Store.video(b.id)]);
+  va.src = blobURL(ba); vb.src = blobURL(bb);
+  fitStage($('#cmp-stage-a'), a.w, a.h, 50); fitStage($('#cmp-stage-b'), b.w, b.h, 50);
+  $('#cmp-phases').innerHTML = PHASES.map((p, i) => `<button data-p="${i}">${PHASE_LABEL[p]}</button>`).join('');
+  renderCompareTable();
+  try { await Promise.all([waitMeta(va), waitMeta(vb)]); } catch (e) { toast(e.message); }
+  await cmpGoto(0);
+  leaveHook = () => { va.pause(); vb.pause(); cancelAnimationFrame(C.raf); };
+}
+async function cmpGoto(p) {
+  C.p = Math.max(0, Math.min(3, p)); const va = $('#cmp-va'), vb = $('#cmp-vb'); va.pause(); $('#cmp-play').textContent = '再生';
+  $('#cmp-scrub').value = C.p;
+  await Promise.all([seek(va, timeAtProgress(C.a, C.p)), seek(vb, timeAtProgress(C.b, C.p))]);
+  drawCompare();
+}
+function drawCompare() {
+  const va = $('#cmp-va'), vb = $('#cmp-vb');
+  const ia = frameIndexAt(C.a, va.currentTime), ib = frameIndexAt(C.b, vb.currentTime);
+  const A1 = prepCanvas($('#cmp-ca')), B1 = prepCanvas($('#cmp-cb'));
+  drawSkeleton(A1.c, C.a.frames[ia].p, A1.W, A1.H, { width: 2 });
+  drawSkeleton(B1.c, C.b.frames[ib].p, B1.W, B1.H, { width: 2 });
+  if (C.overlay) {
+    const pa = alignToA(C.b.frames[ib].p);
+    if (pa) drawSkeleton(A1.c, pa, A1.W, A1.H, { width: 2, alpha: 0.9, colorL: '#ff6bd6', colorR: '#ff6bd6' });
+  }
+}
+// B の骨格を、アドレス時の腰の位置と体幹の長さで A の画面に合わせる
+function alignToA(pb) {
+  const a = C.a, b = C.b; const fa = a.frames[a.phases.address ?? 0], fb = b.frames[b.phases.address ?? 0];
+  const ga = geo(fa, a.w, a.h), gb = geo(fb, b.w, b.h); const ha = ga.hip(), hb = gb.hip(), ta = ga.torso(), tb = gb.torso();
+  if (!ha || !hb || !ta || !tb) return null; const s = ta / tb;
+  return pb.map(q => q ? [(ha[0] + (q[0] * b.w - hb[0]) * s) / a.w, (ha[1] + (q[1] * b.h - hb[1]) * s) / a.h, q[2]] : null);
+}
+function renderCompareTable() {
+  const rows = compareRows(C.a, C.b, C.phase); const ta = tempo(C.a), tb = tempo(C.b);
+  const tr = (t, x, y) => `<tr><td>${esc(t)}</td><td>${esc(x)}</td><td>${esc(y)}</td></tr>`;
+  $('#cmp-metrics').innerHTML = `<h3>テンポ</h3><table><thead><tr><th></th><th>A</th><th>B</th></tr></thead><tbody>`
+    + tr('バックスイング', ta ? F.sec(ta.back) : '—', tb ? F.sec(tb.back) : '—') + tr('ダウンスイング', ta ? F.sec(ta.down) : '—', tb ? F.sec(tb.down) : '—') + tr('テンポ比', ta ? `${ta.ratio.toFixed(1)}:1` : '—', tb ? `${tb.ratio.toFixed(1)}:1` : '—')
+    + `</tbody></table><h3>局面ごとの数値</h3><div class="chips" style="padding:0 0 6px">${PHASES.map(p => `<button data-cph="${p}" class="${p === C.phase ? 'on' : ''}">${PHASE_LABEL[p]}</button>`).join('')}</div><table><thead><tr><th></th><th>A</th><th>B</th></tr></thead><tbody>${rows.map(r => tr(...r)).join('')}</tbody></table>`
+    + `<p class="mute">A：${esc(C.a.title)}<br>B：${esc(C.b.title)}</p>` + (C.a.angle !== C.b.angle ? `<p class="adv caution">撮影方向が違う2本です。数値の比較は同じ方向で撮った動画同士で行ってください。</p>` : '');
+}
+$('#cmp-metrics').addEventListener('click', e => { const b = e.target.closest('[data-cph]'); if (b) { C.phase = b.dataset.cph; renderCompareTable(); } });
+$('#cmp-phases').addEventListener('click', e => { const b = e.target.closest('[data-p]'); if (b) cmpGoto(+b.dataset.p); });
+$('#cmp-scrub').addEventListener('input', e => cmpGoto(+e.target.value));
+$('#cmp-overlay').onclick = () => { C.overlay = !C.overlay; $('#cmp-overlay').classList.toggle('on', C.overlay); drawCompare(); };
+$('#cmp-swap').onclick = () => openCompare(C.b, C.a);
+const cmpStep = d => { const i = frameIndexAt(C.a, $('#cmp-va').currentTime) + d; const f = C.a.frames[Math.max(0, Math.min(C.a.frames.length - 1, i))]; cmpGoto(progressAtTime(C.a, f.t)); };
+$('#cmp-prev').onclick = () => cmpStep(-1);
+$('#cmp-next').onclick = () => cmpStep(1);
+$('#cmp-play').onclick = async () => {
+  const va = $('#cmp-va'), vb = $('#cmp-vb');
+  if (!va.paused) { va.pause(); $('#cmp-play').textContent = '再生'; return; }
+  if (C.p >= 2.999) await cmpGoto(0);
+  va.playbackRate = +$('#cmp-rate').value;
+  try { await va.play(); } catch (e) { toast('再生できませんでした'); return; }
+  $('#cmp-play').textContent = '停止';
+  const endT = timeAtProgress(C.a, 3);
+  const loop = () => {
+    if (va.paused) return;
+    C.p = progressAtTime(C.a, va.currentTime);
+    if (va.currentTime >= endT) { va.pause(); C.p = 3; $('#cmp-play').textContent = '再生'; }
+    const tb = timeAtProgress(C.b, C.p);
+    if (!vb.seeking && Math.abs(vb.currentTime - tb) > 0.008) vb.currentTime = tb;
+    $('#cmp-scrub').value = C.p; drawCompare();
+    C.raf = requestAnimationFrame(loop);
+  };
+  C.raf = requestAnimationFrame(loop);
+};
+
+window.addEventListener('resize', () => { if ($('#v-analysis').classList.contains('show')) drawAnalysis(); if ($('#v-compare').classList.contains('show')) drawCompare(); });
+
+// テスト用に公開
+window.SwingLab = { detectPhases, keyMetrics, summary, timeAtProgress, progressAtTime };
+
+await Store.open();
+goHome();
+// 骨格検出モデルを先に読み込んでおく（失敗しても解析時に再試行）
+getModel('full').catch(e => console.warn('model preload failed', e));
