@@ -98,6 +98,21 @@ th:first-child,td:first-child{text-align:left}
 .hs-set label{display:grid;gap:4px;font-size:13px;color:var(--mute)}
 .hs-set .row{flex-wrap:nowrap;gap:4px;color:var(--ink)}
 .hs-set input,.hs-set select{background:var(--panel);border:1px solid var(--line);border-radius:10px;min-height:44px;padding:0 6px;font-size:16px;width:100%}
+.kind{display:inline-block;font-size:12px;font-weight:700;border-radius:6px;padding:0 6px;margin-right:6px;background:var(--line);color:var(--ink);vertical-align:1px}
+.kind.putt{background:var(--blue);color:#06202b}
+.pt-big{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:8px 0}
+.pt-big div{background:var(--panel);border-radius:12px;padding:10px 12px}
+.pt-big b{display:block;font-size:30px;line-height:1.15;font-variant-numeric:tabular-nums}
+.pt-big b small{font-size:15px;font-weight:400;color:var(--mute);margin-left:3px}
+.pt-big .k{font-size:13px;color:var(--mute)}
+.pt-big .hl b{color:var(--flag)}
+.pt-set{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin:8px 0}
+.pt-set label{display:grid;gap:4px;font-size:13px;color:var(--mute)}
+.pt-set .row{flex-wrap:nowrap;gap:4px;color:var(--ink)}
+.pt-set input{background:var(--panel);border:1px solid var(--line);border-radius:10px;min-height:44px;padding:0 6px;font-size:16px;width:100%}
+.imp-tap{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+.imp-tap button.set::after{content:" ✓";color:var(--good)}
+.imp-tap button.on.set::after{color:#1b1a0c}
 @media (prefers-reduced-motion:reduce){.prog i{transition:none}}
 </style>
 </head>
@@ -130,29 +145,35 @@ th:first-child,td:first-child{text-align:left}
     <div class="field"><label>録画の止め方</label><div class="seg s4" data-seg="rstop"><button data-v="sound" class="on">打球音</button><button data-v="5">5秒</button><button data-v="8">8秒</button><button data-v="0">手動</button></div></div>
     <div class="field" id="rsens-field"><label>打球音の感度（周りの打球音で止まるときは「低」）</label><div class="seg s3" data-seg="rsens"><button data-v="0.12">高</button><button data-v="0.25" class="on">中</button><button data-v="0.45">低</button></div></div>
     <div class="field"><label>コマ数（カメラが対応していれば）</label><div class="seg" data-seg="rfps"><button data-v="60" class="on">60コマ/秒</button><button data-v="30">30コマ/秒</button></div></div>
-    <div class="field"><label>ガイド線</label><div class="seg s3" data-seg="rguide"><button data-v="dtl" class="on">後方</button><button data-v="faceOn">正面</button><button data-v="none">なし</button></div></div>
-    <p class="mute">三脚で固定し、頭から足先まで全身がガイドの枠に入るように置いてください。撮影中は画面が消えません。「構えたら」は、ボタンを押したあと打席でアドレスして約1秒止まると録画が始まります。「打球音」は、インパクトの音を拾ってから2.5秒後に止まり、スイング部分を自動で切り出します（音がしないときは15秒で止まります）。スロー撮影（120/240コマ）はこの画面ではできないので、標準カメラで撮って「＋ 動画」から取り込んでください。</p>
+    <div class="field"><label>ガイド線</label><div class="seg s4" data-seg="rguide"><button data-v="dtl" class="on">後方</button><button data-v="faceOn">正面</button><button data-v="putt">パター</button><button data-v="none">なし</button></div></div>
+    <p class="mute"><span id="rec-tip-swing">三脚で固定し、頭から足先まで全身がガイドの枠に入るように置いてください。</span><span id="rec-tip-putt" hidden>パターは、スマホアームなどでボールの真上（高さ約1m）に横向きで固定し、目標の方向を画面の左右に合わせてください。「構えたら」はパターでは使えないので、タイマーか「すぐ」で始めてください。</span>撮影中は画面が消えません。「構えたら」は、ボタンを押したあと打席でアドレスして約1秒止まると録画が始まります。「打球音」は、インパクトの音を拾ってから2.5秒後に止まり、スイング部分を自動で切り出します（音がしないときは15秒で止まります）。スロー撮影（120/240コマ）はこの画面ではできないので、標準カメラで撮って「＋ 動画」から取り込んでください。</p>
   </div>
 </section>
 
 <!-- 取り込み -->
 <section class="view" id="v-import">
   <header><button class="back" data-back>‹ 戻る</button><h1>取り込み</h1></header>
-  <div class="stage" id="import-stage"><video id="import-video" playsinline muted preload="auto"></video></div>
+  <div class="stage" id="import-stage"><video id="import-video" playsinline muted preload="auto"></video><canvas id="import-canvas"></canvas></div>
   <div class="pad">
+    <div class="field"><label>種類</label><div class="seg" data-seg="kind"><button data-v="swing" class="on">スイング</button><button data-v="putt">パター（真上から）</button></div></div>
     <div class="field"><label>解析する範囲（スイング部分だけに絞ると精度が上がります）</label>
       <div class="row"><span class="time" style="width:4.5em">開始</span><input type="range" id="trim-start" min="0" max="1" step="0.01" value="0" class="grow"><span class="time" id="trim-start-l">0.00秒</span></div>
       <div class="row"><span class="time" style="width:4.5em">終了</span><input type="range" id="trim-end" min="0" max="1" step="0.01" value="1" class="grow"><span class="time" id="trim-end-l">0.00秒</span></div>
     </div>
+    <div id="imp-putt" hidden>
+      <div class="field"><label>最初のコマ（開始位置）でタップして指定</label><div class="imp-tap"><button id="imp-tap-ball">ボール</button><button id="imp-tap-head" class="on">パターのヘッド</button></div>
+        <div class="mute" id="imp-tap-info"></div></div>
+      <div class="field"><label>動画の速さ（スロー撮影なら合わせる。速さの計算に使います）</label><div class="seg s3" data-seg="pslow"><button data-v="1" class="on">等速</button><button data-v="4">120コマスロー</button><button data-v="8">240コマスロー</button></div></div>
+    </div>
     <div id="imp-saverow" style="display:none;margin:8px 0"><button id="btn-save-photos" style="width:100%">撮った動画を写真に保存（共有）</button></div>
     <div class="field"><label for="imp-title">タイトル</label><input type="text" id="imp-title"></div>
     <div class="field"><label>利き手</label><div class="seg" data-seg="hand"><button data-v="right" class="on">右打ち</button><button data-v="left">左打ち</button></div></div>
-    <div class="field"><label>撮影方向</label><div class="seg" data-seg="angle"><button data-v="dtl" class="on">後方（飛球線後ろ）</button><button data-v="faceOn">正面</button></div></div>
-    <div class="field"><label>解析の細かさ</label><div class="seg" data-seg="fps"><button data-v="30" class="on">標準（30コマ/秒）</button><button data-v="60">細かく（60コマ/秒）</button></div></div>
-    <div class="field"><label>骨格検出モデル</label><div class="seg" data-seg="model"><button data-v="full" class="on">高精度</button><button data-v="lite">軽量・速い</button></div></div>
+    <div class="field swing-only"><label>撮影方向</label><div class="seg" data-seg="angle"><button data-v="dtl" class="on">後方（飛球線後ろ）</button><button data-v="faceOn">正面</button></div></div>
+    <div class="field swing-only"><label>解析の細かさ</label><div class="seg" data-seg="fps"><button data-v="30" class="on">標準（30コマ/秒）</button><button data-v="60">細かく（60コマ/秒）</button></div></div>
+    <div class="field swing-only"><label>骨格検出モデル</label><div class="seg" data-seg="model"><button data-v="full" class="on">高精度</button><button data-v="lite">軽量・速い</button></div></div>
     <div id="imp-progress" style="display:none"><div class="prog"><i id="imp-bar"></i></div><div class="mute" id="imp-status"></div></div>
     <div class="row" style="margin-top:14px"><button class="primary grow" id="btn-analyze">解析する</button><button id="btn-cancel" style="display:none">キャンセル</button></div>
-    <p class="mute">撮影のコツ：三脚で固定し、頭から足先まで全身を入れる。明るい場所で、1本の動画に1スイング。</p>
+    <p class="mute" id="imp-tip">撮影のコツ：三脚で固定し、頭から足先まで全身を入れる。明るい場所で、1本の動画に1スイング。</p>
   </div>
 </section>
 
@@ -189,6 +210,29 @@ th:first-child,td:first-child{text-align:left}
   <div class="metrics" id="an-metrics"></div>
 </section>
 
+<!-- パター分析 -->
+<section class="view" id="v-putt">
+  <header><button class="back" data-back>‹ 一覧</button><h1 id="pt-title">パター</h1><button id="pt-export" aria-label="このパットを書き出す">書き出し</button><button id="pt-delete" aria-label="削除">削除</button></header>
+  <div class="stage" id="pt-stage"><video id="pt-video" playsinline muted preload="auto"></video><canvas id="pt-canvas"></canvas></div>
+  <div class="chips" id="pt-views"><button data-view="video" class="on">動画</button><button data-view="strobe">ストロボ（連続写真）</button></div>
+  <div class="bar" id="pt-bar">
+    <button id="pt-prev" aria-label="1コマ戻る">◀︎</button>
+    <button id="pt-play" class="primary" style="min-width:64px">再生</button>
+    <button id="pt-next" aria-label="1コマ進む">▶︎</button>
+    <select id="pt-rate" style="width:auto"><option value="0.125">1/8</option><option value="0.25" selected>1/4</option><option value="0.5">1/2</option><option value="1">等速</option></select>
+    <span class="time grow" id="pt-time" style="text-align:right">0.00秒</span>
+  </div>
+  <div style="padding:0 12px" id="pt-scrubrow"><input type="range" id="pt-scrub" min="0" max="0" step="1" value="0" aria-label="コマ位置"></div>
+  <div class="chips" id="pt-tools">
+    <button data-tool="none" class="on">操作</button>
+    <button data-tool="target">目標線を合わせる</button>
+    <button data-tool="face">フェース線を引く</button>
+    <button id="pt-face-clear">フェース線を消す</button>
+    <button id="pt-redo">解析をやり直す</button>
+  </div>
+  <div class="metrics" id="pt-metrics"></div>
+</section>
+
 <!-- 比較 -->
 <section class="view" id="v-compare">
   <header><button class="back" data-back>‹ 一覧</button><h1>比較</h1><button id="cmp-swap">入替</button></header>
@@ -212,6 +256,6 @@ th:first-child,td:first-child{text-align:left}
 <div class="toast" id="toast"></div>
 
 <!-- 更新のたびに v= を変えて、古い app.js がキャッシュから読まれないようにする -->
-<script type="module" src="app.js?v=20261128hs"></script>
+<script type="module" src="app.js?v=20261128pt"></script>
 </body>
 </html>

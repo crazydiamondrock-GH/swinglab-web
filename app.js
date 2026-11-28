@@ -2,6 +2,7 @@
 // 骨格検出は MediaPipe Pose Landmarker（端末内で実行、外部送信なし）
 // 局面検出と指標計算は SwingLab（iOS 版）のロジックを移植
 import { FilesetResolver, PoseLandmarker } from './vision_bundle.mjs';
+import * as Putt from './putt.js';
 
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
@@ -92,6 +93,19 @@ function seek(v, t) {
     const fin = () => { if (done) return; done = true; v.removeEventListener('seeked', onSeek); res(); };
     const onSeek = () => {
       if (v.requestVideoFrameCallback) { v.requestVideoFrameCallback(() => fin()); setTimeout(fin, 120); } else fin();
+    };
+    v.addEventListener('seeked', onSeek);
+    setTimeout(fin, 4000);
+    v.currentTime = t;
+  });
+}
+// seek と同じだが、実際に表示されたコマの時刻（requestVideoFrameCallback の mediaTime）を返す。使えなければ null
+function seekFrame(v, t) {
+  return new Promise(res => {
+    let done = false, mt = null;
+    const fin = () => { if (done) return; done = true; v.removeEventListener('seeked', onSeek); res(mt); };
+    const onSeek = () => {
+      if (v.requestVideoFrameCallback) { v.requestVideoFrameCallback((now, meta) => { mt = meta && Number.isFinite(meta.mediaTime) ? meta.mediaTime : null; fin(); }); setTimeout(fin, 150); } else fin();
     };
     v.addEventListener('seeked', onSeek);
     setTimeout(fin, 4000);
@@ -622,17 +636,18 @@ $$('[data-seg]').forEach(seg => seg.addEventListener('click', e => {
   const b = e.target.closest('button'); if (!b) return; $$('button', seg).forEach(x => x.classList.toggle('on', x === b));
 }));
 const segVal = name => $(`[data-seg="${name}"] button.on`).dataset.v;
+const setSeg = (name, v) => $$(`[data-seg="${name}"] button`).forEach(x => x.classList.toggle('on', x.dataset.v === String(v)));
 
 // ---------- 一覧 ----------
 let compareMode = false, picked = [];
 async function goHome() {
   freeURLs(); show('v-home');
-  const list = (await Store.all()).sort((a, b) => b.createdAt - a.createdAt);
+  const list = (await Store.all()).filter(r => !compareMode || r.kind !== 'putt').sort((a, b) => b.createdAt - a.createdAt);
   const el = $('#swing-list');
   if (!list.length) {
     el.innerHTML = `<div class="empty"><svg viewBox="0 0 140 140" aria-hidden="true"><ellipse cx="70" cy="122" rx="46" ry="8" fill="#1d3124"/><line x1="70" y1="120" x2="70" y2="28" stroke="#eef3ea" stroke-width="3"/><path d="M70 28 L108 40 L70 54 Z" fill="#f5d33c"/><circle cx="38" cy="116" r="6" fill="#eef3ea"/></svg><b>まだスイングがありません</b><p class="mute">右上の「● 撮影」で撮るか、「＋ 動画」から写真に保存したスイング動画を選んでください。</p></div>`;
   } else {
-    el.innerHTML = list.map(r => `<div class="card" data-id="${esc(r.id)}">${compareMode ? `<input type="checkbox" ${picked.includes(r.id) ? 'checked' : ''} aria-label="比較に選ぶ">` : ''}${r.thumb ? `<img src="${esc(r.thumb)}" alt="" style="width:56px;height:56px;object-fit:cover;border-radius:10px">` : ''}<div class="grow"><div class="t">${esc(r.title)}</div><div class="mute">${esc(new Date(r.createdAt).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }))} · ${r.hand === 'right' ? '右打ち' : '左打ち'} · ${r.angle === 'dtl' ? '後方' : '正面'}${tempo(r) ? ` · テンポ ${tempo(r).ratio.toFixed(1)}:1` : ''}</div></div>${compareMode ? '' : `<button class="del" data-del="${esc(r.id)}" aria-label="削除">削除</button>`}</div>`).join('');
+    el.innerHTML = list.map(r => `<div class="card" data-id="${esc(r.id)}">${compareMode ? `<input type="checkbox" ${picked.includes(r.id) ? 'checked' : ''} aria-label="比較に選ぶ">` : ''}${r.thumb ? `<img src="${esc(r.thumb)}" alt="" style="width:56px;height:56px;object-fit:cover;border-radius:10px">` : ''}<div class="grow"><div class="t">${r.kind === 'putt' ? '<span class="kind putt">パター</span>' : ''}${esc(r.title)}</div><div class="mute">${esc(new Date(r.createdAt).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }))} · ${r.hand === 'right' ? '右打ち' : '左打ち'} · ${r.kind === 'putt' ? esc(puttLine(r)) : `${r.angle === 'dtl' ? '後方' : '正面'}${tempo(r) ? ` · テンポ ${tempo(r).ratio.toFixed(1)}:1` : ''}`}</div></div>${compareMode ? '' : `<button class="del" data-del="${esc(r.id)}" aria-label="削除">削除</button>`}</div>`).join('');
   }
   $('#compare-hint').style.display = compareMode ? 'block' : 'none';
   $('#btn-compare-mode').classList.toggle('on', compareMode);
@@ -653,7 +668,7 @@ $('#swing-list').addEventListener('click', async e => {
     picked = picked.includes(id) ? picked.filter(x => x !== id) : [...picked, id].slice(-2);
     goHome(); return;
   }
-  const rec = (await Store.all()).find(r => r.id === id); if (rec) openAnalysis(rec);
+  const rec = (await Store.all()).find(r => r.id === id); if (rec) (rec.kind === 'putt' ? openPutt(rec) : openAnalysis(rec));
 });
 $('#btn-compare-mode').onclick = () => { compareMode = !compareMode; picked = []; goHome(); };
 $('#btn-compare-go').onclick = async () => {
@@ -749,7 +764,15 @@ function drawRecGuide(pose) {
   const cv = $('#rec-canvas'); if (!recShown()) return;
   const { c, W, H } = prepCanvas(cv); if (!W) return;
   const g = segVal('rguide');
-  if (g !== 'none') {
+  if (g === 'putt') {
+    // 真上から：目標線を画面の左右に、ボールを中央に
+    c.save(); c.strokeStyle = 'rgba(238,243,234,.8)'; c.lineWidth = 1.5; c.setLineDash([8, 6]);
+    c.beginPath(); c.moveTo(0, H / 2); c.lineTo(W, H / 2); c.stroke(); c.setLineDash([]);
+    c.strokeStyle = '#f5d33c'; c.lineWidth = 2.5; c.beginPath(); c.arc(W / 2, H / 2, Math.max(8, W * 0.016), 0, Math.PI * 2); c.stroke();
+    c.fillStyle = 'rgba(238,243,234,.95)'; c.font = '600 13px "Hiragino Sans",system-ui,sans-serif'; c.textAlign = 'center';
+    c.fillText('真上から：目標の方向を左右の線に、ボールを丸に', W / 2, Math.max(16, H * 0.08));
+    c.restore();
+  } else if (g !== 'none') {
     c.save(); c.strokeStyle = 'rgba(238,243,234,.75)'; c.lineWidth = 1.5; c.setLineDash([8, 6]);
     // 全身を入れる枠（上下に少し余白を残す）
     const top = H * 0.06, foot = H * 0.9, bh = foot - top, bw = Math.min(W * 0.84, bh * (g === 'dtl' ? 0.62 : 0.55));
@@ -766,7 +789,13 @@ function drawRecGuide(pose) {
   // 「構えたら」の待機中は、検出した骨格を薄く重ねて、認識できているかを見せる
   if (pose && pose.p) drawSkeleton(c, pose.p, W, H, { alpha: 0.8, width: 2.5, ...(pose.ready ? { colorL: '#7fdc8e', colorR: '#7fdc8e' } : {}) });
 }
-$('[data-seg="rguide"]').addEventListener('click', () => requestAnimationFrame(() => drawRecGuide()));
+$('[data-seg="rguide"]').addEventListener('click', () => {
+  const putt = segVal('rguide') === 'putt';
+  $('#rec-tip-swing').hidden = putt; $('#rec-tip-putt').hidden = !putt;
+  // 骨格で構えを判定する「構えたら」は真上からでは使えないので、5秒タイマーに切り替える
+  if (putt && segVal('rstart') === 'pose') { setSeg('rstart', '5'); toast('パターは「構えたら」が使えないため、5秒タイマーにしました'); }
+  requestAnimationFrame(() => drawRecGuide());
+});
 $('[data-seg="rfps"]').addEventListener('click', () => { if (R.state === 'idle' && recShown()) startCamera(); });
 $('[data-seg="rstop"]').addEventListener('click', () => {
   $('#rsens-field').style.display = wantMic() ? '' : 'none';
@@ -948,7 +977,8 @@ function finishRecording() {
   // 打球音を拾えたときは、インパクトの3秒前から最後までを解析範囲の初期値にする
   const trimStart = R.impactAt ? Math.max(0, R.impactAt - PRE_IMPACT) : 0;
   leaveHook = null; closeRecord();
-  openImport(file, { recorded: true, angle: angle === 'none' ? null : angle, trimStart, impact: !!R.impactAt });
+  if (angle === 'putt') openImport(file, { recorded: true, kind: 'putt', trimStart, impact: !!R.impactAt });
+  else openImport(file, { recorded: true, kind: 'swing', angle: angle === 'none' ? null : angle, trimStart, impact: !!R.impactAt });
   R.impactAt = 0;
 }
 async function requestWake() {
@@ -971,14 +1001,19 @@ function openImport(file, opt = {}) {
   const v = $('#import-video'); v.src = blobURL(file);
   $('#imp-saverow').style.display = opt.recorded ? 'block' : 'none';
   if (opt.angle) $$('[data-seg="angle"] button').forEach(x => x.classList.toggle('on', x.dataset.v === opt.angle));
-  $('#imp-title').value = `スイング ${new Date().toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}`;
+  setSeg('kind', opt.kind || Pref.get('kind', 'swing'));
+  Object.assign(IMP, { ballTap: opt.redo ? opt.redo.ball0 : null, headTap: opt.redo ? opt.redo.headTap : null, auto: null, mode: 'head', redo: opt.redo || null });
+  if (opt.redo) { setSeg('pslow', opt.redo.slow || 1); setSeg('hand', opt.redo.hand); }
+  applyKind();
+  if (opt.title) $('#imp-title').value = opt.title;
   $('#imp-progress').style.display = 'none'; $('#btn-analyze').disabled = false;
   v.onloadedmetadata = () => {
     fitStage($('#import-stage'), v.videoWidth || 9, v.videoHeight || 16, 42);
     // 録画したWebMなどは長さが不明（Infinity）のことがあるので、末尾へ飛ばして長さを確定させる
     if (!isFinite(v.duration)) { v.ondurationchange = () => { if (isFinite(v.duration)) { v.ondurationchange = null; v.currentTime = 0; v.onloadedmetadata(); } }; v.currentTime = 1e7; return; }
     const d = v.duration || 0; for (const id of ['#trim-start', '#trim-end']) { $(id).max = d.toFixed(2); }
-    $('#trim-start').value = Math.min(opt.trimStart || 0, Math.max(0, d - 0.5)).toFixed(2); $('#trim-end').value = d.toFixed(2); trimLabels();
+    $('#trim-start').value = Math.min(opt.trimStart || 0, Math.max(0, d - 0.5)).toFixed(2); $('#trim-end').value = (opt.trimEnd && opt.trimEnd <= d ? opt.trimEnd : d).toFixed(2); trimLabels();
+    if (isPuttImport()) impToStart();
     if (opt.impact) toast('打球音の位置から、解析する範囲を自動で設定しました。', 3500);
     if (d > 15) toast('長い動画です。スイング部分だけに範囲を絞ると速く正確になります。', 4000);
   };
@@ -988,7 +1023,10 @@ function trimLabels() {
   if (e - s < 0.5) { if (document.activeElement === $('#trim-start')) s = Math.max(0, e - 0.5); else e = Math.min(+$('#trim-end').max, s + 0.5); $('#trim-start').value = s; $('#trim-end').value = e; }
   $('#trim-start-l').textContent = F.sec(s); $('#trim-end-l').textContent = F.sec(e);
 }
-for (const id of ['#trim-start', '#trim-end']) $(id).addEventListener('input', e => { trimLabels(); const v = $('#import-video'); v.currentTime = +e.target.value; });
+for (const id of ['#trim-start', '#trim-end']) $(id).addEventListener('input', e => { trimLabels(); const v = $('#import-video'); v.currentTime = +e.target.value; drawImpTaps(); });
+// パター：開始位置を動かしたら指定し直し、終了位置を動かしたあとは開始のコマに戻す（ボールとヘッドは開始のコマで指定するため）
+$('#trim-start').addEventListener('change', () => { if (!isPuttImport()) return; IMP.ballTap = null; IMP.headTap = null; IMP.mode = 'head'; impToStart(); });
+$('#trim-end').addEventListener('change', () => { if (isPuttImport()) impToStart(); });
 $('#btn-save-photos').onclick = async () => {
   if (!importFile) return;
   const data = { files: [importFile] };
@@ -1001,6 +1039,7 @@ $('#btn-save-photos').onclick = async () => {
 $('#btn-cancel').onclick = () => { cancelFlag = true; };
 $('#btn-analyze').onclick = async () => {
   if (analyzing || !importFile) return;
+  if (isPuttImport()) { analyzePuttImport(); return; }
   const v = $('#import-video');
   analyzing = true; cancelFlag = false;
   $('#btn-analyze').disabled = true; $('#btn-cancel').style.display = ''; $('#imp-progress').style.display = 'block';
@@ -1014,7 +1053,7 @@ $('#btn-analyze').onclick = async () => {
     prog(1, '局面を検出しています…');
     fixSwaps(an.frames);
     const phases = detectPhases(an.frames, an.w, an.h);
-    const rec = { id: (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random()), createdAt: Date.now(), title: $('#imp-title').value.trim() || 'スイング', hand: segVal('hand'), angle: segVal('angle'), ...an, phases, autoPhases: { ...phases }, shapes: [], thumb: null, lrFixed: 1 };
+    const rec = { id: newId(), createdAt: Date.now(), kind: 'swing', title: $('#imp-title').value.trim() || 'スイング', hand: segVal('hand'), angle: segVal('angle'), ...an, phases, autoPhases: { ...phases }, shapes: [], thumb: null, lrFixed: 1 };
     const ti = phases.top ?? phases.address ?? 0;
     await seek(v, rec.frames[ti].t);
     try { const c = document.createElement('canvas'); const s = 120 / Math.max(an.w, an.h); c.width = Math.round(an.w * s); c.height = Math.round(an.h * s); c.getContext('2d').drawImage(v, 0, 0, c.width, c.height); rec.thumb = c.toDataURL('image/jpeg', 0.7); } catch (e) { rec.thumb = null; }
@@ -1205,6 +1244,383 @@ cvA.addEventListener('pointerup', e => {
   A.draft = null; drawAnalysis();
 });
 
+// ---------- パター（真上から撮った動画）----------
+// 位置の検出と指標の計算は putt.js。ここでは取り込み画面でのタップ、コマの読み出し、ストロボ合成、パター分析画面を扱う。
+function newId() { return crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random(); }
+const FRAME_EPS = 0.002; // 記録したコマの時刻はコマの始まりなので、少し後ろを指定して同じコマを出す
+const PROC_W = 960; // 解析に使う画像の幅（ボールの直径が約30ピクセルになる大きさ）
+const IMP = { ballTap: null, headTap: null, auto: null, mode: 'head', redo: null, proc: null };
+const isPuttImport = () => segVal('kind') === 'putt';
+function applyKind() {
+  const putt = isPuttImport();
+  $$('#v-import .swing-only').forEach(el => el.style.display = putt ? 'none' : '');
+  $('#imp-putt').hidden = !putt;
+  $('#imp-tip').textContent = putt
+    ? '撮影のコツ：ボールの真上（高さ約1m）から横向きで撮り、目標の方向を画面の左右に合わせる。1本の動画に1パット。範囲は構えてからボールが画面の外に出るまでに絞ると速く解析できます。'
+    : '撮影のコツ：三脚で固定し、頭から足先まで全身を入れる。明るい場所で、1本の動画に1スイング。';
+  const t = $('#imp-title'), auto = /^(スイング|パット) \d/.test(t.value) || !t.value;
+  if (auto) t.value = `${putt ? 'パット' : 'スイング'} ${new Date().toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}`;
+  const v = $('#import-video'); if (putt && v.readyState >= 1) impToStart(); else drawImpTaps();
+}
+$('[data-seg="kind"]').addEventListener('click', () => { Pref.set('kind', segVal('kind')); applyKind(); });
+// 解析用の小さめの画像に動画のコマを描く
+function procCanvas(v) {
+  const s = Math.min(1, PROC_W / Math.max(v.videoWidth, v.videoHeight, 1));
+  const w = Math.max(2, Math.round(v.videoWidth * s)), h = Math.max(2, Math.round(v.videoHeight * s));
+  const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+  return { cv, ctx: cv.getContext('2d', { willReadFrequently: true }), w, h };
+}
+function grabNow(v, P) { P.ctx.drawImage(v, 0, 0, P.w, P.h); return P.ctx.getImageData(0, 0, P.w, P.h); }
+// 開始位置のコマを出して、ボールを自動で探す
+async function impToStart() {
+  const v = $('#import-video'); if (!isPuttImport()) return;
+  try { await waitMeta(v); } catch (e) { return; }
+  await seek(v, +$('#trim-start').value);
+  IMP.proc = procCanvas(v);
+  try {
+    const M = Putt.maps(grabNow(v, IMP.proc));
+    IMP.auto = Putt.autoBall(M, IMP.ballTap);
+    if (IMP.ballTap && IMP.auto) IMP.ballTap = [IMP.auto.x, IMP.auto.y];
+  } catch (e) { console.warn(e); IMP.auto = null; }
+  if (!IMP.auto) IMP.mode = 'ball';
+  drawImpTaps();
+}
+function drawImpTaps() {
+  const cv = $('#import-canvas'); const { c, W, H } = prepCanvas(cv);
+  const putt = isPuttImport(); cv.style.pointerEvents = putt ? 'auto' : 'none';
+  $('#imp-tap-ball').classList.toggle('on', IMP.mode === 'ball'); $('#imp-tap-head').classList.toggle('on', IMP.mode === 'head');
+  $('#imp-tap-ball').classList.toggle('set', !!IMP.auto); $('#imp-tap-head').classList.toggle('set', !!IMP.headTap);
+  if (!putt || !IMP.proc) return;
+  const v = $('#import-video'); const atStart = Math.abs(v.currentTime - +$('#trim-start').value) < 0.06;
+  const sx = W / IMP.proc.w, sy = H / IMP.proc.h;
+  $('#imp-tap-info').textContent = (IMP.auto ? `ボール：${IMP.ballTap ? '指定した位置' : '自動で検出'}（直径 約${IMP.auto.d.toFixed(0)}ピクセル）。` : 'ボール：見つかりません。「ボール」を選んで、ボールをタップしてください。')
+    + (IMP.headTap ? ' ヘッド：指定済み。' : ' ヘッド：「パターのヘッド」を選んで、ヘッドの真ん中をタップしてください。');
+  if (!atStart) return; // 終了位置を動かしている間は印を出さない
+  c.save(); c.lineWidth = 2.5;
+  if (IMP.auto) {
+    c.strokeStyle = '#f5d33c'; c.beginPath(); c.arc(IMP.auto.x * sx, IMP.auto.y * sy, Math.max(6, IMP.auto.d / 2 * sx + 3), 0, Math.PI * 2); c.stroke();
+    label(c, 'ボール', IMP.auto.x * sx, IMP.auto.y * sy - IMP.auto.d * sy - 8, !IMP.headTap || IMP.headTap[0] > IMP.auto.x);
+  }
+  if (IMP.headTap) {
+    const d = IMP.auto ? IMP.auto.d : IMP.proc.w * 0.03; const r = d * 1.1;
+    c.strokeStyle = '#5ec8f2'; c.strokeRect((IMP.headTap[0] - r) * sx, (IMP.headTap[1] - r) * sy, r * 2 * sx, r * 2 * sy);
+    c.fillStyle = '#5ec8f2'; c.beginPath(); c.arc(IMP.headTap[0] * sx, IMP.headTap[1] * sy, 3, 0, Math.PI * 2); c.fill();
+  }
+  c.restore();
+}
+$('#imp-tap-ball').onclick = () => { IMP.mode = 'ball'; drawImpTaps(); };
+$('#imp-tap-head').onclick = () => { IMP.mode = 'head'; drawImpTaps(); };
+$('#import-canvas').addEventListener('pointerdown', async e => {
+  if (!isPuttImport() || !IMP.proc) return; e.preventDefault();
+  const v = $('#import-video'); const st = +$('#trim-start').value;
+  if (Math.abs(v.currentTime - st) > 0.06) { await impToStart(); toast('開始位置のコマに戻しました。もう一度タップしてください'); return; }
+  const p = norm(e, $('#import-canvas')); const q = [p[0] * IMP.proc.w, p[1] * IMP.proc.h];
+  if (IMP.mode === 'ball') {
+    const M = Putt.maps(grabNow(v, IMP.proc)); const b = Putt.autoBall(M, q);
+    if (!b) { toast('そこにボールが見つかりませんでした。ボールの真ん中をタップしてください'); return; }
+    IMP.ballTap = [b.x, b.y]; IMP.auto = b; IMP.mode = 'head';
+  } else {
+    IMP.headTap = q;
+    if (IMP.auto && Math.hypot(q[0] - IMP.auto.x, q[1] - IMP.auto.y) < IMP.auto.d * 0.6) toast('ボールの上をタップしています。ボールに重ならないヘッドの真ん中をタップしてください', 4000);
+  }
+  drawImpTaps();
+});
+$('[data-seg="pslow"]').addEventListener('click', () => Pref.set('putt.slow', +segVal('pslow')));
+
+async function analyzePuttImport() {
+  const v = $('#import-video');
+  if (!IMP.proc) await impToStart();
+  if (!IMP.auto) { toast('ボールが見つかりません。「ボール」を選んでボールをタップしてください', 4000); IMP.mode = 'ball'; drawImpTaps(); return; }
+  if (!IMP.headTap) { toast('「パターのヘッド」を選んで、ヘッドの真ん中をタップしてください', 4000); IMP.mode = 'head'; drawImpTaps(); return; }
+  analyzing = true; cancelFlag = false;
+  $('#btn-analyze').disabled = true; $('#btn-cancel').style.display = ''; $('#imp-progress').style.display = 'block';
+  const prog = (r, s) => { $('#imp-bar').style.width = `${Math.round(r * 100)}%`; $('#imp-status').textContent = s; };
+  try {
+    await waitMeta(v);
+    const start = +$('#trim-start').value, end = Math.min(+$('#trim-end').value, (v.duration || 0) - 0.01);
+    const t0 = performance.now(); const P = procCanvas(v);
+    // 60コマ/秒で読む（30コマの動画で同じコマが続くときは putt.js 側で飛ばす）
+    // コマの境目ちょうどの時刻は前後どちらのコマになるか決まらないので、1/120秒ずらして読む
+    const times = []; for (let k = 0; start + (k + 0.5) / 60 <= end + 1e-6; k++) times.push(start + (k + 0.5) / 60);
+    // 実際に表示されたコマの時刻を使う（速さの計算がコマの読み違いでずれないように）
+    const grab = async t => { const mt = await seekFrame(v, t); return { img: grabNow(v, P), t: mt ?? t }; };
+    const tr = await Putt.trackPutt({ grab, times, ballTap: [IMP.auto.x, IMP.auto.y], headTap: IMP.headTap, onProgress: prog, isCancelled: () => cancelFlag });
+    const old = IMP.redo;
+    const rec = {
+      id: old ? old.id : newId(), createdAt: old ? old.createdAt : Date.now(), kind: 'putt', title: $('#imp-title').value.trim() || 'パット',
+      hand: segVal('hand'), slow: +segVal('pslow'), start, end, fps: 60, ...tr,
+      targetM: old ? old.targetM : Pref.get('putt.targetM', 2), actualM: old ? old.actualM : null, face: old ? old.face : null, targetAngle: old ? old.targetAngle : null,
+    };
+    prog(1, 'ストロボ写真を作っています…');
+    try { rec.strobe = await makeStrobe(v, P, rec, grab); } catch (e) { console.warn('strobe', e); rec.strobe = null; }
+    try {
+      const c = document.createElement('canvas'); const s = 120 / Math.max(P.w, P.h); c.width = Math.round(P.w * s); c.height = Math.round(P.h * s);
+      if (rec.strobe) { const im = await loadImage(rec.strobe); c.getContext('2d').drawImage(im, 0, 0, c.width, c.height); }
+      else { await seek(v, start); c.getContext('2d').drawImage(v, 0, 0, c.width, c.height); }
+      rec.thumb = c.toDataURL('image/jpeg', 0.7);
+    } catch (e) { rec.thumb = null; }
+    await Store.putVideo(rec.id, importFile); await Store.put(rec);
+    toast(`解析が終わりました（${((performance.now() - t0) / 1000).toFixed(0)}秒）`);
+    openPutt(rec);
+  } catch (e) {
+    if (e.message === 'cancel') toast('キャンセルしました'); else { console.error(e); toast(e.message || '解析に失敗しました', 5000); }
+    $('#imp-progress').style.display = 'none';
+  } finally {
+    analyzing = false; $('#btn-analyze').disabled = false; $('#btn-cancel').style.display = 'none';
+  }
+}
+function loadImage(src) { return new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = rej; im.src = src; }); }
+// ストロボ（連続写真）：ヘッドが動いている間の約9コマと、転がるボールが重ならない間隔のコマを、動かない背景（中央値）に重ねる
+async function makeStrobe(v, P, rec, grab) {
+  const m = Putt.puttMetrics(rec, {}); const n = rec.frames.length; const d0 = rec.d0;
+  const idx = new Set(); const hp = m.hp;
+  if (hp && hp.start != null && hp.hs.length) {
+    const a = hp.hs[hp.start].i, b = hp.hs[hp.fin != null && hp.fin >= 0 ? hp.fin : hp.hs.length - 1].i;
+    for (let j = 0; j < 9; j++) idx.add(Math.round(a + (b - a) * j / 8));
+  }
+  if (m.bp.pts) {
+    let last = null, nb = 0;
+    for (const q of m.bp.pts) {
+      if (q.s < d0 * 1.2) continue;
+      if (!last || Math.hypot(q.p[0] - last[0], q.p[1] - last[1]) >= d0 * 1.6) { idx.add(q.i); last = q.p; if (++nb >= 7) break; }
+    }
+  }
+  if (!idx.size) return null;
+  const pts = [];
+  for (const f of rec.frames) { if (f.b) pts.push(f.b); }
+  if (hp && hp.start != null) for (const q of hp.hs) pts.push(q.p);
+  const xs = pts.map(q => q[0]), ys = pts.map(q => q[1]); const pad = d0 * 1.8;
+  const roi = [Math.min(...xs) - pad, Math.min(...ys) - pad, Math.max(...xs) + pad, Math.max(...ys) + pad];
+  const bgs = [];
+  const at = async t => (await grab(t + FRAME_EPS)).img;
+  for (let j = 0; j < 9; j++) bgs.push(await at(rec.frames[Math.round((n - 1) * j / 8)].t));
+  const shots = [];
+  for (const i of [...idx].sort((a, b) => a - b)) shots.push(await at(rec.frames[i].t));
+  const out = Putt.strobe(bgs, shots, roi);
+  const c = document.createElement('canvas'); c.width = out.width; c.height = out.height; c.getContext('2d').putImageData(out, 0, 0);
+  return c.toDataURL('image/jpeg', 0.85);
+}
+
+// ----- パター分析画面 -----
+const PT = { rec: null, m: null, idx: 0, view: 'strobe', tool: 'none', raf: 0, img: null, draft: null, drag: null };
+const dirLabel = v => v == null ? '—' : Math.abs(v) < 0.05 ? '0.0°' : `${v > 0 ? '右' : '左'} ${Math.abs(v).toFixed(1)}°`;
+function puttOpt(rec) { return { stimpFt: Pref.get('putt.stimpFt', 9), targetM: rec.targetM || Pref.get('putt.targetM', 2), actualM: rec.actualM || null }; }
+function puttLine(r) {
+  try { const m = Putt.puttMetrics(r, puttOpt(r)); return [m.launch != null ? `打ち出し ${dirLabel(m.launch)}` : '', m.ballSpeed ? `${m.ballSpeed.toFixed(2)}m/s` : ''].filter(Boolean).join(' · ') || 'パター'; } catch (e) { return 'パター'; }
+}
+// インパクトの時刻（ボールが動き出した時刻）に一番近いコマ
+function puttImpactIdx(rec, m) {
+  const t = m.bp.tImp ?? m.hp?.tImp; if (t == null) return null;
+  return frameIndexAt(rec, rec.start + t * (rec.slow || 1));
+}
+async function openPutt(rec) {
+  leaveCurrent(); freeURLs(); PT.rec = rec; PT.draft = null; PT.img = null;
+  PT.view = rec.strobe ? 'strobe' : 'video';
+  show('v-putt'); $('#pt-title').textContent = rec.title;
+  const v = $('#pt-video'); const blob = await Store.video(rec.id);
+  if (!blob) { toast('動画が見つかりません'); goHome(); return; }
+  v.src = blobURL(blob); v.playbackRate = +$('#pt-rate').value;
+  fitStage($('#pt-stage'), rec.w, rec.h);
+  $('#pt-scrub').max = rec.frames.length - 1;
+  if (rec.strobe) loadImage(rec.strobe).then(im => { if (PT.rec === rec) { PT.img = im; drawPutt(); } }).catch(() => {});
+  computePutt(); setPtTool('none'); setPtView(PT.view); renderPutt();
+  try { await waitMeta(v); } catch (e) { toast(e.message); }
+  await ptGoto(0);
+  leaveHook = () => { v.pause(); cancelAnimationFrame(PT.raf); };
+}
+function computePutt() { PT.m = Putt.puttMetrics(PT.rec, puttOpt(PT.rec)); }
+function setPtView(view) {
+  PT.view = view === 'strobe' && PT.rec.strobe ? 'strobe' : 'video';
+  $$('#pt-views button').forEach(b => { b.classList.toggle('on', b.dataset.view === PT.view); if (b.dataset.view === 'strobe') b.disabled = !PT.rec.strobe; });
+  const strobe = PT.view === 'strobe';
+  $('#pt-video').style.visibility = strobe ? 'hidden' : 'visible';
+  $('#pt-bar').style.display = strobe ? 'none' : ''; $('#pt-scrubrow').style.display = strobe ? 'none' : '';
+  if (strobe) { $('#pt-video').pause(); $('#pt-play').textContent = '再生'; }
+  drawPutt();
+}
+$('#pt-views').addEventListener('click', e => { const b = e.target.closest('button'); if (b && !b.disabled) setPtView(b.dataset.view); });
+async function ptGoto(i) {
+  const rec = PT.rec; PT.idx = Math.max(0, Math.min(rec.frames.length - 1, i));
+  const v = $('#pt-video'); v.pause(); $('#pt-play').textContent = '再生';
+  $('#pt-scrub').value = PT.idx; drawPutt(); ptTime();
+  await seek(v, rec.frames[PT.idx].t + FRAME_EPS); drawPutt();
+}
+function ptTime() { const r = PT.rec; $('#pt-time').textContent = `${F.sec((r.frames[PT.idx].t - r.start) / (r.slow || 1))} · ${PT.idx + 1}/${r.frames.length}`; }
+$('#pt-prev').onclick = () => ptGoto(PT.idx - 1);
+$('#pt-next').onclick = () => ptGoto(PT.idx + 1);
+$('#pt-scrub').addEventListener('input', e => ptGoto(+e.target.value));
+$('#pt-rate').onchange = e => { $('#pt-video').playbackRate = +e.target.value; };
+$('#pt-play').onclick = async () => {
+  const v = $('#pt-video'), rec = PT.rec;
+  if (!v.paused) { v.pause(); $('#pt-play').textContent = '再生'; return; }
+  if (PT.idx >= rec.frames.length - 1) await seek(v, rec.frames[0].t);
+  v.playbackRate = +$('#pt-rate').value;
+  try { await v.play(); } catch (e) { toast('再生できませんでした'); return; }
+  $('#pt-play').textContent = '停止';
+  const endT = rec.frames[rec.frames.length - 1].t;
+  const loop = () => {
+    if (v.paused) return;
+    if (v.currentTime >= endT) { v.pause(); PT.idx = rec.frames.length - 1; $('#pt-play').textContent = '再生'; }
+    else PT.idx = frameIndexAt(rec, v.currentTime);
+    $('#pt-scrub').value = PT.idx; drawPutt(); ptTime();
+    PT.raf = requestAnimationFrame(loop);
+  };
+  PT.raf = requestAnimationFrame(loop);
+};
+function drawPutt() {
+  const rec = PT.rec, m = PT.m; if (!rec || !m) return;
+  const { c, W, H } = prepCanvas($('#pt-canvas'));
+  const strobe = PT.view === 'strobe';
+  if (strobe && PT.img) c.drawImage(PT.img, 0, 0, W, H);
+  const sx = W / rec.w, sy = H / rec.h, S = q => [q[0] * sx, q[1] * sy];
+  const upto = strobe ? rec.frames.length - 1 : PT.idx;
+  const p0 = m.bp.p0, u = m.u;
+  c.save(); c.lineCap = 'round'; c.lineJoin = 'round';
+  // 目標線（白の点線、ボールの位置を通る）
+  const e1 = rayToEdge(p0, [p0[0] + u[0], p0[1] + u[1]], rec.w, rec.h), e0 = rayToEdge(p0, [p0[0] - u[0], p0[1] - u[1]], rec.w, rec.h);
+  c.strokeStyle = 'rgba(255,255,255,.85)'; c.lineWidth = 1.5; c.setLineDash([7, 6]);
+  c.beginPath(); c.moveTo(...S(e0)); c.lineTo(...S(e1)); c.stroke(); c.setLineDash([]);
+  // ヘッドの軌跡（青）
+  c.strokeStyle = '#5ec8f2'; c.lineWidth = 2.5; c.beginPath(); let on = false;
+  for (let i = 0; i <= upto; i++) { const h = rec.frames[i].h; if (!h) continue; const q = S(h); if (!on) { c.moveTo(...q); on = true; } else c.lineTo(...q); }
+  c.stroke();
+  const hp = m.hp;
+  if (hp && hp.top != null && hp.hs[hp.top] && hp.hs[hp.top].i <= upto) { const q = S(hp.hs[hp.top].p); c.fillStyle = '#5ec8f2'; c.beginPath(); c.arc(...q, 4, 0, Math.PI * 2); c.fill(); }
+  // ボールの打ち出し方向（黄）と、転がった位置
+  const launched = m.bp.launch >= 0 && (strobe || upto >= m.bp.launch);
+  if (m.bp.dir && launched) {
+    const e = rayToEdge(p0, [p0[0] + m.bp.dir[0], p0[1] + m.bp.dir[1]], rec.w, rec.h);
+    c.strokeStyle = '#f5d33c'; c.lineWidth = 2.5; c.beginPath(); c.moveTo(...S(p0)); c.lineTo(...S(e)); c.stroke();
+    const lp = S([p0[0] + (e[0] - p0[0]) * 0.55, p0[1] + (e[1] - p0[1]) * 0.55]);
+    label(c, `打ち出し ${dirLabel(m.launch)}`, lp[0] - 40, lp[1] + (m.launch > 0 ? -14 : 30));
+  }
+  c.strokeStyle = 'rgba(245,211,60,.9)'; c.lineWidth = 1.5;
+  if (!strobe) for (let i = 0; i <= upto; i++) { const b = rec.frames[i].b; if (!b) continue; if (i !== upto && i % 2) continue; c.beginPath(); c.arc(...S(b), Math.max(2, rec.d0 / 2 * sx), 0, Math.PI * 2); c.stroke(); }
+  // フェース線（オレンジ）
+  const face = PT.draft || rec.face;
+  if (face) {
+    c.strokeStyle = '#ff9b4a'; c.lineWidth = 3; c.beginPath(); c.moveTo(...S(face[0])); c.lineTo(...S(face[1])); c.stroke();
+    if (!PT.draft && m.faceSrc === 'line') { const q = S(face[1]); label(c, `フェース ${dirLabel(m.face)}`, q[0] + 6, q[1]); }
+  }
+  c.restore();
+}
+function setPtTool(t) {
+  PT.tool = t; PT.draft = null; $$('#pt-tools [data-tool]').forEach(b => b.classList.toggle('on', b.dataset.tool === t));
+  if (PT.rec) drawPutt();
+}
+$('#pt-tools').addEventListener('click', async e => {
+  const b = e.target.closest('button'); if (!b || !PT.rec) return; const rec = PT.rec;
+  if (b.dataset.tool) {
+    setPtTool(b.dataset.tool);
+    if (b.dataset.tool === 'target') toast('ボールから目標の方向へ指でなぞってください。水平に近いときは水平に合わせます', 4000);
+    if (b.dataset.tool === 'face') {
+      const i = puttImpactIdx(rec, PT.m); setPtView('video');
+      if (i != null) await ptGoto(Math.max(0, i - 1));
+      toast('インパクト直前のコマで、フェース（ボールに当たる面）に沿って指でなぞってください', 4500);
+    }
+    return;
+  }
+  if (b.id === 'pt-face-clear') { rec.face = null; await Store.put(rec); computePutt(); renderPutt(); drawPutt(); }
+  if (b.id === 'pt-redo') {
+    const blob = await Store.video(rec.id); if (!blob) return;
+    leaveCurrent();
+    openImport(new File([blob], blob.name || 'putt.mp4', { type: blob.type || 'video/mp4' }), { kind: 'putt', trimStart: rec.start, trimEnd: rec.end, title: rec.title, redo: rec });
+    toast('ボールとヘッドの位置を確かめて「解析する」を押してください', 4000);
+  }
+});
+const cvP = $('#pt-canvas');
+const ptPoint = e => { const p = norm(e, cvP); return [p[0] * PT.rec.w, p[1] * PT.rec.h]; };
+function setTargetFrom(q) {
+  const p0 = PT.m.bp.p0; if (Math.hypot(q[0] - p0[0], q[1] - p0[1]) < PT.rec.d0) return;
+  let a = Math.atan2(q[1] - p0[1], q[0] - p0[0]);
+  for (const h of [0, Math.PI, -Math.PI]) if (Math.abs(a - h) < 0.7 * Math.PI / 180) a = h === -Math.PI ? Math.PI : h; // 水平に吸着
+  PT.rec.targetAngle = a; computePutt(); drawPutt();
+}
+cvP.addEventListener('pointerdown', e => {
+  if (!PT.rec) return; e.preventDefault(); cvP.setPointerCapture(e.pointerId);
+  if (PT.tool === 'target') { PT.drag = { target: true }; setTargetFrom(ptPoint(e)); return; }
+  if (PT.tool === 'face') { const q = ptPoint(e); PT.draft = [q, q]; drawPutt(); return; }
+  if (PT.view === 'video') PT.drag = { x: e.clientX, idx: PT.idx };
+});
+cvP.addEventListener('pointermove', e => {
+  if (!PT.rec) return;
+  if (PT.tool === 'target') { if (PT.drag) setTargetFrom(ptPoint(e)); return; }
+  if (PT.tool === 'face') { if (PT.draft) { PT.draft[1] = ptPoint(e); drawPutt(); } return; }
+  if (!PT.drag) return;
+  const ni = Math.max(0, Math.min(PT.rec.frames.length - 1, PT.drag.idx + Math.round((e.clientX - PT.drag.x) / 10)));
+  if (ni !== PT.idx) { PT.idx = ni; $('#pt-scrub').value = ni; drawPutt(); ptTime(); const v = $('#pt-video'); v.pause(); if (!v.seeking) v.currentTime = PT.rec.frames[ni].t + FRAME_EPS; }
+});
+cvP.addEventListener('pointerup', async () => {
+  if (!PT.rec) return; const rec = PT.rec;
+  if (PT.tool === 'target') { PT.drag = null; await Store.put(rec); renderPutt(); return; }
+  if (PT.tool === 'face') {
+    const d = PT.draft; PT.draft = null;
+    if (d && Math.hypot(d[1][0] - d[0][0], d[1][1] - d[0][1]) > rec.d0 * 0.5) { rec.face = d.map(q => [+q[0].toFixed(1), +q[1].toFixed(1)]); await Store.put(rec); computePutt(); renderPutt(); }
+    drawPutt(); return;
+  }
+  if (PT.drag) { const i = PT.idx; PT.drag = null; ptGoto(i); }
+});
+function renderPutt() {
+  const rec = PT.rec, m = PT.m, o = puttOpt(rec), el = $('#pt-metrics'); const rh = rec.hand !== 'left';
+  const big = (k, v, unit, cls = '') => `<div class="${cls}"><span class="k">${esc(k)}</span><b>${esc(v)}${unit ? `<small>${esc(unit)}</small>` : ''}</b></div>`;
+  const adv = [];
+  if (!m.bp.dir) adv.push(['ボールの転がりを追えませんでした。ボールが白くはっきり映るように撮るか、「解析をやり直す」でボールの位置を指定してください。', 'caution']);
+  if (!m.club) adv.push(['ヘッドの動きを追えませんでした。「解析をやり直す」で、ヘッドの真ん中（模様のある所）をタップし直してください。', 'caution']);
+  if (m.launch != null) {
+    const cm = Math.abs((o.targetM || 2) * Math.tan(m.launch * Math.PI / 180) * 100);
+    if (Math.abs(m.launch) <= 1) adv.push([`打ち出しは目標線から±1°以内です（${(o.targetM || 2).toFixed(1)}mで約${cm.toFixed(0)}cmのずれ）。`, 'good']);
+    else adv.push([`打ち出しが目標の${m.launch > 0 ? '右' : '左'}へ${Math.abs(m.launch).toFixed(1)}°ずれています。${(o.targetM || 2).toFixed(1)}m先で約${cm.toFixed(0)}cmのずれになります。`, 'caution']);
+  }
+  if (m.tempo) {
+    if (m.tempo.ratio >= 1.6 && m.tempo.ratio <= 2.6) adv.push([`テンポ比 ${m.tempo.ratio.toFixed(1)}:1 は、目安とされる2:1前後です。`, 'good']);
+    else adv.push([`テンポ比が ${m.tempo.ratio.toFixed(1)}:1 です。バックストロークとフォワードストロークの時間の比は2:1前後が目安とされています。`, 'caution']);
+  }
+  const inout = m.path == null ? '' : Math.abs(m.path) < 0.5 ? '（ほぼまっすぐ）' : ((m.path > 0) === rh ? '（インサイド・アウト）' : '（アウトサイド・イン）');
+  const openClose = m.face == null ? '' : Math.abs(m.face) < 0.5 ? '（スクエア）' : ((m.face > 0) === rh ? '（開き）' : '（閉じ）');
+  const st = m.stop;
+  const rows = [
+    { t: 'フェース角', v: dirLabel(m.face), d: `${openClose}${m.faceSrc === 'line' ? 'インパクトで引いたフェース線から' : '打ち出し方向と軌道からの推定。「フェース線を引く」で実測できます'}` },
+    { t: 'ヘッドの軌道', v: dirLabel(m.path), d: `${inout}インパクト前のヘッドの進む向き（目安）` },
+    { t: 'ミート率', v: m.smash ? m.smash.toFixed(2) : '—', d: 'ボール速度 ÷ ヘッド速度' },
+    { t: 'バックストロークの幅', v: m.hp && m.hp.backLen != null ? `${(m.hp.backLen / 10).toFixed(0)}cm` : '—', d: 'アドレスの位置から（目標線の方向）' },
+    { t: 'フォローの幅', v: m.hp && m.hp.follow != null ? `${(m.hp.follow / 10).toFixed(0)}cm` : '—', d: 'インパクトの位置から（目標線の方向）' },
+  ];
+  const res = st ? [
+    { t: '距離の過不足', v: `${Math.abs(st.long * 100).toFixed(0)}cm ${st.long >= 0 ? 'オーバー' : 'ショート'}`, d: st.src === 'actual' ? '実際の距離から' : '理論距離から' },
+    { t: '左右のずれ', v: Math.abs(st.side * 100) < 0.5 ? 'なし' : `${st.side > 0 ? '右' : '左'} ${Math.abs(st.side * 100).toFixed(0)}cm`, d: '止まる位置で、目標線から' },
+    { t: '誤差（カップまで）', v: `${(st.err * 100).toFixed(0)}cm`, d: '止まる位置から目標までの直線距離' },
+  ] : [];
+  el.innerHTML = `<div class="pt-big">${big('打ち出し方向', dirLabel(m.launch), '', 'hl')}${big('ボール速度', m.ballSpeed ? m.ballSpeed.toFixed(2) : '—', 'm/s')}${big('理論距離', m.theory ? m.theory.toFixed(2) : '—', 'm')}${big('ヘッド速度', m.club ? m.club.toFixed(2) : '—', 'm/s')}</div>`
+    + (m.tempo ? `<div class="tempo"><div><span class="mute">バック</span><b>${m.tempo.back.toFixed(2)}</b><span class="mute">秒</span></div><div><span class="mute">フォワード</span><b>${m.tempo.down.toFixed(2)}</b><span class="mute">秒</span></div><div><span class="mute">テンポ比</span><b>${m.tempo.ratio.toFixed(1)}</b><span class="mute">: 1</span></div></div>` : '')
+    + adv.map(([t, lv]) => `<div class="adv ${lv}">${esc(t)}</div>`).join('')
+    + `<h3>ストローク</h3>` + rows.map(i => itemHTML({ ...i, lv: '' })).join('')
+    + `<h3>目標との比較</h3><div class="pt-set"><label>目標距離<span class="row"><input type="number" id="pt-target" inputmode="decimal" min="0.3" max="30" step="0.1" value="${esc(o.targetM)}">m</span></label>`
+    + `<label>グリーンの速さ<span class="row"><input type="number" id="pt-stimp" inputmode="decimal" min="5" max="15" step="0.5" value="${esc(o.stimpFt)}">ft</span></label>`
+    + `<label>実際の距離（任意）<span class="row"><input type="number" id="pt-actual" inputmode="decimal" min="0" max="30" step="0.01" value="${esc(rec.actualM || '')}" placeholder="—">m</span></label></div>`
+    + res.map(i => itemHTML({ ...i, lv: '' })).join('')
+    + (rec.actualM && m.ballSpeed ? `<div class="row" style="margin:6px 0"><button id="pt-cal" class="grow">実際の距離でグリーンの速さを補正（${Putt.stimpFromActual(m.ballSpeed, rec.actualM).toFixed(1)}ft）</button></div>` : '')
+    + `<p class="mute" style="margin-top:12px">理論距離は、ボール速度とグリーンの速さ（スティンプメーターのフィート）から計算した目安です。マットや芝の状態で変わるので、実際に転がった距離を入れて「補正」すると、そのグリーンに合わせられます（補正した速さは次のパットにも使われます）。</p>`
+    + `<p class="mute">長さはボールの直径（42.67mm）を基準にしています。真上から撮れていないと、角度や長さがずれます。打ち出し方向・ボール速度は比較的正確で、ヘッドの軌道とフェース角（推定）は目安です。</p>`;
+}
+$('#pt-metrics').addEventListener('change', async e => {
+  const rec = PT.rec; if (!rec) return; const v = parseFloat(e.target.value);
+  if (e.target.id === 'pt-target') { if (v >= 0.3 && v <= 30) { rec.targetM = v; Pref.set('putt.targetM', v); await Store.put(rec); } else toast('目標距離は0.3〜30mで入力してください'); }
+  else if (e.target.id === 'pt-stimp') { if (v >= 5 && v <= 15) Pref.set('putt.stimpFt', v); else toast('グリーンの速さは5〜15フィートで入力してください'); }
+  else if (e.target.id === 'pt-actual') { rec.actualM = v > 0 && v <= 30 ? v : null; await Store.put(rec); }
+  else return;
+  computePutt(); renderPutt(); drawPutt();
+});
+$('#pt-metrics').addEventListener('click', e => {
+  if (e.target.id !== 'pt-cal' || !PT.rec) return;
+  const ft = Putt.stimpFromActual(PT.m.ballSpeed, PT.rec.actualM);
+  if (!(ft >= 3 && ft <= 20)) { toast('補正できる範囲（3〜20フィート）を超えています。距離を確かめてください', 4500); return; }
+  Pref.set('putt.stimpFt', +ft.toFixed(1)); computePutt(); renderPutt(); toast(`グリーンの速さを ${ft.toFixed(1)}ft にしました`);
+});
+$('#pt-delete').onclick = () => sheet('このパットを削除しますか？', '取り込んだ動画と解析結果が消えます。元に戻せません。写真アプリの元の動画は消えません。', [
+  { label: '削除する', cls: 'danger', fn: async () => { await Store.remove(PT.rec.id); leaveCurrent(); goHome(); toast('削除しました'); } },
+]);
+$('#pt-export').onclick = () => { if (PT.rec) exportSwings([PT.rec], '1putt'); };
+
 // ---------- 比較 ----------
 const C = { a: null, b: null, p: 0, raf: 0, overlay: false, phase: 'top', busyB: false };
 async function openCompare(a, b) {
@@ -1365,10 +1781,10 @@ $('#bundle-input').addEventListener('change', async e => {
   ]);
 });
 
-window.addEventListener('resize', () => { if ($('#v-analysis').classList.contains('show')) drawAnalysis(); if ($('#v-compare').classList.contains('show')) drawCompare(); if ($('#v-record').classList.contains('show')) recLayout(); });
+window.addEventListener('resize', () => { if ($('#v-analysis').classList.contains('show')) drawAnalysis(); if ($('#v-putt').classList.contains('show')) drawPutt(); if ($('#v-import').classList.contains('show')) drawImpTaps(); if ($('#v-compare').classList.contains('show')) drawCompare(); if ($('#v-record').classList.contains('show')) recLayout(); });
 
 // テスト用に公開
-window.SwingLab = { fixSwaps, detectPhases, keyMetrics, summary, timeAtProgress, progressAtTime };
+window.SwingLab = { fixSwaps, detectPhases, keyMetrics, summary, timeAtProgress, progressAtTime, Putt };
 
 await Store.open();
 goHome();
