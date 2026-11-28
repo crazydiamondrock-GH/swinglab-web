@@ -130,6 +130,43 @@ async function analyzeVideo(v, { start, end, fps, model }, onProgress, isCancell
   return { frames, w, h, fps, start, end };
 }
 
+// ---------- 左右の取り違えの補正 ----------
+// 姿勢推定はコマによって左右の腕・脚を入れ替えて返すことがある。
+// 前のコマとの距離が、入れ替えた方が明らかに近いときだけ、腕・脚・頭の組ごとに入れ替える。
+const SWAP_GROUPS = [
+  [['leftShoulder', 'rightShoulder'], ['leftElbow', 'rightElbow'], ['leftWrist', 'rightWrist']],
+  [['leftHip', 'rightHip'], ['leftKnee', 'rightKnee'], ['leftAnkle', 'rightAnkle']],
+  [['leftEye', 'rightEye'], ['leftEar', 'rightEar']],
+].map(g => g.map(([a, b]) => [JI[a], JI[b]]));
+function fixSwaps(frames) {
+  let prev = null, swapped = 0;
+  for (const f of frames) {
+    if (prev) {
+      for (const grp of SWAP_GROUPS) {
+        let keep = 0, swap = 0, n = 0;
+        for (const [a, b] of grp) {
+          const pa = prev[a], pb = prev[b], ca = f.p[a], cb = f.p[b];
+          if (!pa || !pb || !ca || !cb) continue;
+          keep += Math.hypot(ca[0] - pa[0], ca[1] - pa[1]) + Math.hypot(cb[0] - pb[0], cb[1] - pb[1]);
+          swap += Math.hypot(cb[0] - pa[0], cb[1] - pa[1]) + Math.hypot(ca[0] - pb[0], ca[1] - pb[1]);
+          n++;
+        }
+        if (n >= 2 && swap < keep * 0.5) { for (const [a, b] of grp) { const t = f.p[a]; f.p[a] = f.p[b]; f.p[b] = t; } swapped++; }
+      }
+      const mid = (a, b) => f.p[a] && f.p[b] ? [(f.p[a][0] + f.p[b][0]) / 2, (f.p[a][1] + f.p[b][1]) / 2, Math.min(f.p[a][2], f.p[b][2])] : null;
+      f.p[JI.neck] = mid(JI.leftShoulder, JI.rightShoulder); f.p[JI.root] = mid(JI.leftHip, JI.rightHip);
+    }
+    // 次のコマの基準は、欠けた関節を直前の値で補ったもの
+    prev = prev ? f.p.map((q, i) => q || prev[i]) : f.p.slice();
+  }
+  return swapped;
+}
+async function ensureFixed(rec) {
+  if (rec.lrFixed) return;
+  fixSwaps(rec.frames); rec.lrFixed = 1;
+  try { await Store.put(rec); } catch (e) { /* 保存できなくても表示は続ける */ }
+}
+
 // ---------- 局面検出（PhaseDetector.swift の移植） ----------
 function detectPhases(frames, w, h) {
   const n = frames.length; const res = {};
@@ -238,7 +275,8 @@ function geo(frame, w, h) {
     head: () => pt('nose') || mid('leftEar', 'rightEar') || mid('leftEye', 'rightEye'),
     torso() { const a = g.hip(), b = g.sh(); return a && b ? Math.hypot(a[0] - b[0], a[1] - b[1]) : null; },
     spine() { const a = g.hip(), b = g.sh(); if (!a || !b) return null; const dy = a[1] - b[1]; if (dy <= 0) return null; return Math.atan2(Math.abs(b[0] - a[0]), dy) * 180 / Math.PI; },
-    tilt(l, t) { const p = pt(l), q = pt(t); if (!p || !q) return null; const dx = Math.abs(p[0] - q[0]), dy = p[1] - q[1]; if (dx + Math.abs(dy) <= 1) return null; return Math.atan2(dy, dx) * 180 / Math.PI; },
+    // 左右の関節が横方向にほぼ重なる（後方撮影のトップなど）と角度が不安定になるので、体幹の長さの30%未満なら出さない
+    tilt(l, t) { const p = pt(l), q = pt(t); if (!p || !q) return null; const dx = Math.abs(p[0] - q[0]), dy = p[1] - q[1]; const tl = g.torso(); if (dx + Math.abs(dy) <= 1 || (tl && dx < tl * 0.3)) return null; return Math.atan2(dy, dx) * 180 / Math.PI; },
     angle(a, b, c) { const pa = pt(a), pb = pt(b), pc = pt(c); if (!pa || !pb || !pc) return null; const v1 = [pa[0] - pb[0], pa[1] - pb[1]], v2 = [pc[0] - pb[0], pc[1] - pb[1]]; const n1 = Math.hypot(...v1), n2 = Math.hypot(...v2); if (n1 <= 1 || n2 <= 1) return null; return Math.acos(Math.max(-1, Math.min(1, (v1[0] * v2[0] + v1[1] * v2[1]) / (n1 * n2)))) * 180 / Math.PI; },
     dist(a, b) { const p = pt(a), q = pt(b); return p && q ? Math.hypot(p[0] - q[0], p[1] - q[1]) : null; },
   };
@@ -335,7 +373,7 @@ function summary(rec) {
 function compareRows(a, b, phase) {
   const ma = a.phases[phase] != null ? keyMetrics(a, a.phases[phase]) : {}, mb = b.phases[phase] != null ? keyMetrics(b, b.phases[phase]) : {};
   const dtl = a.angle === 'dtl';
-  const rows = [[dtl ? '前傾角' : '体の左右の傾き', 'spine', F.deg], ['傾きの変化（アドレス比）', 'spineChange', F.sdeg], ['頭の移動（左右）', 'headX', F.spct], ['頭の移動（上下）', 'headY', F.spct], ['肩の傾き', 'shTilt', F.sdeg], ['リード腕の肘', 'leadElbow', F.deg], ['リード膝', 'leadKnee', F.deg]];
+  const rows = [[dtl ? '前傾角' : '体の左右の傾き', 'spine', F.deg], ['傾きの変化（アドレス比）', 'spineChange', F.sdeg], ['頭の移動（左右）', 'headX', F.spct], ['頭の移動（上下）', 'headY', F.spct], ['肩の傾き（＋はリード肩が下）', 'shTilt', F.sdeg], ['リード腕の肘', 'leadElbow', F.deg], ['リード膝', 'leadKnee', F.deg]];
   if (!dtl) rows.push(['肩の回転（推定）', 'shTurn', F.deg], ['腰の回転（推定）', 'hipTurn', F.deg], ['腰の左右移動', 'sway', F.spct]);
   return rows.map(([t, k, f]) => [t, f(ma[k]), f(mb[k])]);
 }
@@ -513,8 +551,9 @@ $('#btn-analyze').onclick = async () => {
     const t0 = performance.now();
     const an = await analyzeVideo(v, { start, end, fps: +segVal('fps'), model: segVal('model') }, prog, () => cancelFlag);
     prog(1, '局面を検出しています…');
+    fixSwaps(an.frames);
     const phases = detectPhases(an.frames, an.w, an.h);
-    const rec = { id: (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random()), createdAt: Date.now(), title: $('#imp-title').value.trim() || 'スイング', hand: segVal('hand'), angle: segVal('angle'), ...an, phases, autoPhases: { ...phases }, shapes: [], thumb: null };
+    const rec = { id: (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random()), createdAt: Date.now(), title: $('#imp-title').value.trim() || 'スイング', hand: segVal('hand'), angle: segVal('angle'), ...an, phases, autoPhases: { ...phases }, shapes: [], thumb: null, lrFixed: 1 };
     const ti = phases.top ?? phases.address ?? 0;
     await seek(v, rec.frames[ti].t);
     try { const c = document.createElement('canvas'); const s = 120 / Math.max(an.w, an.h); c.width = Math.round(an.w * s); c.height = Math.round(an.h * s); c.getContext('2d').drawImage(v, 0, 0, c.width, c.height); rec.thumb = c.toDataURL('image/jpeg', 0.7); } catch (e) { rec.thumb = null; }
@@ -532,6 +571,7 @@ $('#btn-analyze').onclick = async () => {
 // ---------- 分析 ----------
 const A = { rec: null, idx: 0, tool: 'none', draft: null, layers: { skel: true, trail: true, guide: true }, tab: 'summary', raf: 0 };
 async function openAnalysis(rec) {
+  await ensureFixed(rec);
   leaveCurrent(); freeURLs(); A.rec = rec; A.idx = rec.phases.address ?? 0; A.draft = null; setTool('none');
   show('v-analysis'); $('#an-title').textContent = rec.title;
   const v = $('#an-video'); const blob = await Store.video(rec.id);
@@ -665,6 +705,7 @@ cvA.addEventListener('pointerup', e => {
 // ---------- 比較 ----------
 const C = { a: null, b: null, p: 0, raf: 0, overlay: false, phase: 'top', busyB: false };
 async function openCompare(a, b) {
+  await ensureFixed(a); await ensureFixed(b);
   leaveCurrent(); freeURLs(); C.a = a; C.b = b; C.p = 0; show('v-compare');
   const va = $('#cmp-va'), vb = $('#cmp-vb');
   const [ba, bb] = await Promise.all([Store.video(a.id), Store.video(b.id)]);
@@ -739,7 +780,7 @@ $('#cmp-play').onclick = async () => {
 window.addEventListener('resize', () => { if ($('#v-analysis').classList.contains('show')) drawAnalysis(); if ($('#v-compare').classList.contains('show')) drawCompare(); });
 
 // テスト用に公開
-window.SwingLab = { detectPhases, keyMetrics, summary, timeAtProgress, progressAtTime };
+window.SwingLab = { fixSwaps, detectPhases, keyMetrics, summary, timeAtProgress, progressAtTime };
 
 await Store.open();
 goHome();
