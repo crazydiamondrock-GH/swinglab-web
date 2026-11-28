@@ -1124,11 +1124,16 @@ async function exportSwings(recs, label) {
     const { blob, count } = await makeBundle(recs);
     const file = new File([blob], `swinglab-${label}-${stamp()}.swinglab`, { type: 'application/octet-stream' });
     $('#toast').style.display = 'none';
-    // iPhone は共有シート（AirDrop・ファイルに保存など）、パソコンは通常のダウンロード
+    // iPhone は共有シート（AirDrop・ファイルに保存など）、パソコンは通常のダウンロード。
+    // Safari の共有シートは「タップした直後」でないと開けない（ファイル作成を待つ間に権限が切れる）ため、
+    // 準備ができたら確認シートを出し、そのボタンのタップで共有シートを開く。
     const data = { files: [file] };
     const mobile = /iPhone|iPad|Android/.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent));
     if (mobile && navigator.canShare?.(data)) {
-      try { await navigator.share(data); } catch (e) { if (e.name !== 'AbortError') { console.warn(e); download(file); } }
+      sheet(`${count}本の書き出しの準備ができました`, `${file.name}（${(file.size / 1048576).toFixed(1)}MB）。AirDropでパソコンへ送るか、「ファイルに保存」でiCloud Driveに保存してください。`, [
+        { label: '共有する', cls: 'primary', fn: () => { navigator.share(data).catch(e => { if (e.name !== 'AbortError') { console.warn(e); toast(`共有できませんでした（${e.name}）。「ファイルとして保存」を試してください。`, 6000); } }); } },
+        { label: 'ファイルとして保存', fn: () => download(file) },
+      ]);
     } else download(file);
     return count;
   } catch (e) { console.error(e); toast(e.message || '書き出せませんでした', 5000); }

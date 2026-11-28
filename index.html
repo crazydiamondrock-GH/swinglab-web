@@ -200,6 +200,7 @@ th:first-child,td:first-child{text-align:left}
 <div class="sheet" id="sheet"><div class="box"><div id="sheet-title" style="font-weight:700"></div><div class="mute" id="sheet-sub"></div><div class="grid" id="sheet-grid"></div><button style="width:100%;margin-top:10px" id="sheet-close">閉じる</button></div></div>
 <div class="toast" id="toast"></div>
 
-<script type="module" src="app.js"></script>
+<!-- 更新のたびに v= を変えて、古い app.js がキャッシュから読まれないようにする -->
+<script type="module" src="app.js?v=20261128b"></script>
 </body>
 </html>
