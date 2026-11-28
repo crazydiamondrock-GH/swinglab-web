@@ -483,7 +483,7 @@ async function goHome() {
   const list = (await Store.all()).sort((a, b) => b.createdAt - a.createdAt);
   const el = $('#swing-list');
   if (!list.length) {
-    el.innerHTML = `<div class="empty"><svg viewBox="0 0 140 140" aria-hidden="true"><ellipse cx="70" cy="122" rx="46" ry="8" fill="#1d3124"/><line x1="70" y1="120" x2="70" y2="28" stroke="#eef3ea" stroke-width="3"/><path d="M70 28 L108 40 L70 54 Z" fill="#f5d33c"/><circle cx="38" cy="116" r="6" fill="#eef3ea"/></svg><b>まだスイングがありません</b><p class="mute">右上の「＋ 動画」から、写真に保存したスイング動画を選んでください。</p></div>`;
+    el.innerHTML = `<div class="empty"><svg viewBox="0 0 140 140" aria-hidden="true"><ellipse cx="70" cy="122" rx="46" ry="8" fill="#1d3124"/><line x1="70" y1="120" x2="70" y2="28" stroke="#eef3ea" stroke-width="3"/><path d="M70 28 L108 40 L70 54 Z" fill="#f5d33c"/><circle cx="38" cy="116" r="6" fill="#eef3ea"/></svg><b>まだスイングがありません</b><p class="mute">右上の「● 撮影」で撮るか、「＋ 動画」から写真に保存したスイング動画を選んでください。</p></div>`;
   } else {
     el.innerHTML = list.map(r => `<div class="card" data-id="${esc(r.id)}">${compareMode ? `<input type="checkbox" ${picked.includes(r.id) ? 'checked' : ''} aria-label="比較に選ぶ">` : ''}${r.thumb ? `<img src="${esc(r.thumb)}" alt="" style="width:56px;height:56px;object-fit:cover;border-radius:10px">` : ''}<div class="grow"><div class="t">${esc(r.title)}</div><div class="mute">${esc(new Date(r.createdAt).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }))} · ${r.hand === 'right' ? '右打ち' : '左打ち'} · ${r.angle === 'dtl' ? '後方' : '正面'}${tempo(r) ? ` · テンポ ${tempo(r).ratio.toFixed(1)}:1` : ''}</div></div>${compareMode ? '' : `<button class="del" data-del="${esc(r.id)}" aria-label="削除">削除</button>`}</div>`).join('');
   }
@@ -514,18 +514,187 @@ $('#btn-compare-go').onclick = async () => {
   if (a && b) { compareMode = false; picked = []; openCompare(a, b); }
 };
 
+// ---------- 撮影 ----------
+// getUserMedia でカメラ映像を出し、MediaRecorder で録画する。撮った動画は取り込み画面へ渡すだけで、外部には送らない。
+const R = { stream: null, recorder: null, chunks: [], state: 'idle', timer: 0, stopTimer: 0, raf: 0, wake: null, audio: null, t0: 0, fps: 0, fpsCb: 0 };
+$('#btn-record').onclick = openRecord;
+async function openRecord() {
+  leaveCurrent(); freeURLs(); show('v-record');
+  leaveHook = closeRecord;
+  R.state = 'idle'; recUI();
+  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) { $('#rec-info').textContent = 'このブラウザではアプリ内撮影が使えません。標準カメラで撮って「＋ 動画」から取り込んでください。'; return; }
+  await startCamera();
+  requestWake();
+}
+async function startCamera() {
+  stopCamera();
+  $('#rec-info').textContent = 'カメラを準備しています…';
+  const fps = +segVal('rfps');
+  const want = { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: fps } };
+  try {
+    R.stream = await navigator.mediaDevices.getUserMedia({ video: want, audio: false });
+  } catch (e) {
+    console.error(e);
+    $('#rec-info').textContent = e.name === 'NotAllowedError'
+      ? 'カメラの使用が許可されていません。iPhoneの「設定」→「アプリ」→「Safari」→「カメラ」で「確認」か「許可」にして、もう一度開いてください。'
+      : `カメラを起動できませんでした（${e.name || e.message}）。`;
+    return;
+  }
+  const v = $('#rec-video'); v.srcObject = R.stream;
+  try { await v.play(); } catch (e) { /* autoplay 属性で再生される */ }
+  v.onresize = recLayout; v.onloadedmetadata = recLayout;
+  recLayout(); measureFps();
+}
+function stopCamera() {
+  if (R.stream) R.stream.getTracks().forEach(t => t.stop());
+  R.stream = null; const v = $('#rec-video'); v.srcObject = null;
+  if (R.fpsCb && v.cancelVideoFrameCallback) v.cancelVideoFrameCallback(R.fpsCb);
+  R.fpsCb = 0;
+}
+function closeRecord() {
+  clearInterval(R.timer); clearTimeout(R.stopTimer); cancelAnimationFrame(R.raf);
+  if (R.recorder && R.recorder.state !== 'inactive') { R.recorder.onstop = null; R.recorder.stop(); }
+  R.recorder = null; R.state = 'idle';
+  stopCamera(); releaseWake();
+}
+function recLayout() {
+  const v = $('#rec-video');
+  fitStage($('#rec-stage'), v.videoWidth || 9, v.videoHeight || 16, 60);
+  requestAnimationFrame(drawRecGuide);
+  recInfo();
+}
+function recInfo() {
+  if (R.state !== 'idle' || !R.stream) return;
+  const v = $('#rec-video'); const st = R.stream.getVideoTracks()[0]?.getSettings() || {};
+  const w = v.videoWidth || st.width, h = v.videoHeight || st.height;
+  const fps = R.fps ? `実測 約${R.fps}コマ/秒` : (st.frameRate ? `${Math.round(st.frameRate)}コマ/秒` : '');
+  $('#rec-info').textContent = w ? `${w}×${h} · ${fps}` : 'カメラを準備しています…';
+}
+// プレビューの実際のコマ数を測る（設定値どおりに出ているとは限らないため）
+function measureFps() {
+  const v = $('#rec-video'); if (!v.requestVideoFrameCallback) return;
+  let n = 0, first = 0; R.fps = 0;
+  const cb = (now, meta) => {
+    if (!R.stream) return;
+    if (!first) first = meta.mediaTime || now / 1000;
+    n++;
+    const t = (meta.mediaTime || now / 1000) - first;
+    if (t >= 1.5) { R.fps = Math.round((n - 1) / t); recInfo(); return; }
+    R.fpsCb = v.requestVideoFrameCallback(cb);
+  };
+  R.fpsCb = v.requestVideoFrameCallback(cb);
+}
+function drawRecGuide() {
+  const cv = $('#rec-canvas'); if (!$('#v-record').classList.contains('show')) return;
+  const { c, W, H } = prepCanvas(cv); const g = segVal('rguide'); if (g === 'none' || !W) return;
+  c.save(); c.strokeStyle = 'rgba(238,243,234,.75)'; c.lineWidth = 1.5; c.setLineDash([8, 6]);
+  // 全身を入れる枠（上下に少し余白を残す）
+  const top = H * 0.06, foot = H * 0.9, bh = foot - top, bw = Math.min(W * 0.84, bh * (g === 'dtl' ? 0.62 : 0.55));
+  c.strokeRect((W - bw) / 2, top, bw, bh);
+  c.beginPath(); c.moveTo(W / 2, top); c.lineTo(W / 2, foot); c.stroke();
+  c.setLineDash([]); c.strokeStyle = '#f5d33c'; c.lineWidth = 2.5;
+  c.beginPath(); c.moveTo((W - bw) / 2 - 10, foot); c.lineTo((W + bw) / 2 + 10, foot); c.stroke();
+  c.fillStyle = '#f5d33c'; c.font = '600 13px "Hiragino Sans",system-ui,sans-serif'; c.textAlign = 'center';
+  c.fillText('足元をこの線に', W / 2, Math.min(H - 6, foot + 18));
+  c.fillStyle = 'rgba(238,243,234,.9)';
+  c.fillText(g === 'dtl' ? '後方：飛球線の後ろ、手元の高さから' : '正面：体の正面、おへその高さから', W / 2, top - 8 > 12 ? top - 8 : top + 16);
+  c.restore();
+}
+$('[data-seg="rguide"]').addEventListener('click', () => requestAnimationFrame(drawRecGuide));
+$('[data-seg="rfps"]').addEventListener('click', () => { if (R.state === 'idle' && $('#v-record').classList.contains('show')) startCamera(); });
+
+function recUI() {
+  const busy = R.state !== 'idle';
+  const b = $('#btn-rec-go'); b.classList.toggle('on', busy); b.setAttribute('aria-label', busy ? '止める' : '撮影開始');
+  $$('[data-seg^="r"] button').forEach(x => x.disabled = busy);
+  $('#rec-badge').style.display = R.state === 'rec' ? 'block' : 'none';
+  if (R.state !== 'count') $('#rec-count').style.display = 'none';
+}
+function beep(freq = 880, ms = 120) {
+  try {
+    const a = R.audio; if (!a) return;
+    const o = a.createOscillator(), g = a.createGain(); o.frequency.value = freq; g.gain.value = 0.25;
+    o.connect(g); g.connect(a.destination); o.start(); o.stop(a.currentTime + ms / 1000);
+  } catch (e) { /* 音が出なくても撮影は続ける */ }
+}
+$('#btn-rec-go').onclick = () => {
+  if (R.state === 'count') { clearInterval(R.timer); R.state = 'idle'; recUI(); recInfo(); toast('タイマーを止めました'); return; }
+  if (R.state === 'rec') { stopRecording(); return; }
+  if (!R.stream) { startCamera(); return; }
+  // 音はユーザー操作の中で準備しておく必要がある（iOS）
+  try { R.audio = R.audio || new (window.AudioContext || window.webkitAudioContext)(); R.audio.resume(); } catch (e) { R.audio = null; }
+  let n = +segVal('rtimer');
+  if (!n) { startRecording(); return; }
+  R.state = 'count'; recUI();
+  const el = $('#rec-count'); el.style.display = 'flex'; el.textContent = n; beep();
+  $('#rec-info').textContent = 'タイマー作動中。もう一度押すと止まります。';
+  R.timer = setInterval(() => {
+    n--;
+    if (n <= 0) { clearInterval(R.timer); startRecording(); return; }
+    el.textContent = n; beep();
+  }, 1000);
+};
+function pickMime() {
+  for (const m of ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm']) if (MediaRecorder.isTypeSupported?.(m)) return m;
+  return '';
+}
+function startRecording() {
+  const mime = pickMime();
+  try {
+    R.recorder = new MediaRecorder(R.stream, { ...(mime ? { mimeType: mime } : {}), videoBitsPerSecond: 16e6 });
+  } catch (e) { console.error(e); toast('録画を開始できませんでした', 4000); R.state = 'idle'; recUI(); return; }
+  R.chunks = [];
+  R.recorder.ondataavailable = e => { if (e.data && e.data.size) R.chunks.push(e.data); };
+  R.recorder.onstop = finishRecording;
+  R.recorder.start(1000);
+  R.state = 'rec'; R.t0 = performance.now(); recUI(); beep(1320, 300);
+  $('#rec-info').textContent = '録画中。ボタンを押すと止まります。';
+  const len = +segVal('rlen');
+  if (len) R.stopTimer = setTimeout(stopRecording, len * 1000);
+  const tick = () => { if (R.state !== 'rec') return; $('#rec-elapsed').textContent = F.sec((performance.now() - R.t0) / 1000); R.raf = requestAnimationFrame(tick); };
+  tick();
+}
+function stopRecording() {
+  clearTimeout(R.stopTimer); cancelAnimationFrame(R.raf);
+  if (R.recorder && R.recorder.state !== 'inactive') { R.recorder.stop(); beep(660, 200); }
+}
+function finishRecording() {
+  const type = (R.recorder && R.recorder.mimeType) || R.chunks[0]?.type || 'video/mp4';
+  const blob = new Blob(R.chunks, { type }); R.chunks = []; R.recorder = null; R.state = 'idle';
+  if (!blob.size) { recUI(); toast('録画できませんでした', 4000); return; }
+  const d = new Date(), pad = x => String(x).padStart(2, '0');
+  const ext = type.includes('mp4') ? 'mp4' : 'webm';
+  const file = new File([blob], `swing-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.${ext}`, { type });
+  const angle = segVal('rguide');
+  leaveHook = null; closeRecord();
+  openImport(file, { recorded: true, angle: angle === 'none' ? null : angle });
+}
+async function requestWake() {
+  try { if (navigator.wakeLock && !R.wake) { R.wake = await navigator.wakeLock.request('screen'); R.wake.addEventListener('release', () => { R.wake = null; }); } } catch (e) { R.wake = null; }
+}
+function releaseWake() { try { R.wake?.release(); } catch (e) { /* 無視 */ } R.wake = null; }
+document.addEventListener('visibilitychange', () => {
+  if (!$('#v-record').classList.contains('show')) return;
+  if (document.hidden) { if (R.state === 'rec') stopRecording(); else if (R.state === 'count') { clearInterval(R.timer); R.state = 'idle'; recUI(); } }
+  else { requestWake(); if (!R.stream && R.state === 'idle') startCamera(); }
+});
+
 // ---------- 取り込み ----------
 let importFile = null, cancelFlag = false, analyzing = false;
 $('#file-input').addEventListener('change', e => {
   const f = e.target.files[0]; e.target.value = ''; if (!f) return; openImport(f);
 });
-function openImport(file) {
+function openImport(file, opt = {}) {
   freeURLs(); importFile = file; show('v-import');
   const v = $('#import-video'); v.src = blobURL(file);
+  $('#imp-saverow').style.display = opt.recorded ? 'block' : 'none';
+  if (opt.angle) $$('[data-seg="angle"] button').forEach(x => x.classList.toggle('on', x.dataset.v === opt.angle));
   $('#imp-title').value = `スイング ${new Date().toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}`;
   $('#imp-progress').style.display = 'none'; $('#btn-analyze').disabled = false;
   v.onloadedmetadata = () => {
     fitStage($('#import-stage'), v.videoWidth || 9, v.videoHeight || 16, 42);
+    // 録画したWebMなどは長さが不明（Infinity）のことがあるので、末尾へ飛ばして長さを確定させる
+    if (!isFinite(v.duration)) { v.ondurationchange = () => { if (isFinite(v.duration)) { v.ondurationchange = null; v.currentTime = 0; v.onloadedmetadata(); } }; v.currentTime = 1e7; return; }
     const d = v.duration || 0; for (const id of ['#trim-start', '#trim-end']) { $(id).max = d.toFixed(2); }
     $('#trim-start').value = 0; $('#trim-end').value = d.toFixed(2); trimLabels();
     if (d > 15) toast('長い動画です。スイング部分だけに範囲を絞ると速く正確になります。', 4000);
@@ -537,6 +706,15 @@ function trimLabels() {
   $('#trim-start-l').textContent = F.sec(s); $('#trim-end-l').textContent = F.sec(e);
 }
 for (const id of ['#trim-start', '#trim-end']) $(id).addEventListener('input', e => { trimLabels(); const v = $('#import-video'); v.currentTime = +e.target.value; });
+$('#btn-save-photos').onclick = async () => {
+  if (!importFile) return;
+  const data = { files: [importFile] };
+  if (navigator.canShare?.(data)) {
+    try { await navigator.share(data); } catch (e) { if (e.name !== 'AbortError') toast('保存できませんでした', 4000); }
+  } else {
+    const a = document.createElement('a'); a.href = blobURL(importFile); a.download = importFile.name; document.body.appendChild(a); a.click(); a.remove();
+  }
+};
 $('#btn-cancel').onclick = () => { cancelFlag = true; };
 $('#btn-analyze').onclick = async () => {
   if (analyzing || !importFile) return;
@@ -777,7 +955,7 @@ $('#cmp-play').onclick = async () => {
   C.raf = requestAnimationFrame(loop);
 };
 
-window.addEventListener('resize', () => { if ($('#v-analysis').classList.contains('show')) drawAnalysis(); if ($('#v-compare').classList.contains('show')) drawCompare(); });
+window.addEventListener('resize', () => { if ($('#v-analysis').classList.contains('show')) drawAnalysis(); if ($('#v-compare').classList.contains('show')) drawCompare(); if ($('#v-record').classList.contains('show')) recLayout(); });
 
 // テスト用に公開
 window.SwingLab = { fixSwaps, detectPhases, keyMetrics, summary, timeAtProgress, progressAtTime };
