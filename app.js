@@ -1083,26 +1083,32 @@ function hiddenVideo(url) {
 async function scanSwingRange(r) {
   r.scanning = true; $('#rec-trim').hidden = false; saveBtnState();
   const info = $('#rtrim-info'); info.textContent = 'スイング部分を探しています…';
-  const v = hiddenVideo(r.url);
-  let found = null;
-  try {
-    try { await v.play(); v.pause(); } catch (e) { /* iOS で読み込みを促す */ }
-    await waitMeta(v);
-    const dur = r.dur || await mediaDuration(v);
-    const an = await analyzeVideo(v, { start: 0, end: Math.max(0, dur - 0.05), fps: SCAN_FPS, model: 'lite' },
-      (x) => { if (R.replay === r) info.textContent = `スイング部分を探しています… ${Math.round(x * 100)}%`; }, () => R.replay !== r);
-    fixSwaps(an.frames);
-    const ph = detectPhases(an.frames, an.w, an.h), T = k => an.frames[k].t;
-    if (ph.address != null && ph.finish != null) found = [T(ph.address) - CUT_PRE, T(ph.finish) + CUT_POST];
-    else if (ph.impact != null) found = [T(ph.impact) - 2.5, T(ph.impact) + 2.0];
-  } catch (e) { if (e.message !== 'cancel') console.warn('swing scan', e); }
-  v.remove();
+  const found = await findSwingRange(r.url, r.dur,
+    x => { if (R.replay === r) info.textContent = `スイング部分を探しています… ${Math.round(x * 100)}%`; }, () => R.replay !== r);
   if (R.replay !== r) return;
   r.scanning = false;
   if (found) { setReplayRange(found[0], found[1]); replayFromStart(); toast('スイング部分を見つけました。前後は削除します。', 3000); }
   else toast('スイングを見つけられませんでした。残す範囲を手で合わせてください。', 4000);
   rtrimLabels();
   prepareCut();
+}
+// 骨格検出（軽量モデル・10コマ/秒）でアドレス〜フィニッシュを探し、残す範囲 [開始, 終了] を返す。見つからなければ null
+async function findSwingRange(url, dur, onProg, isCancelled) {
+  const v = hiddenVideo(url);
+  let found = null;
+  try {
+    try { await v.play(); v.pause(); } catch (e) { /* iOS で読み込みを促す */ }
+    await waitMeta(v);
+    dur = dur || await mediaDuration(v);
+    const an = await analyzeVideo(v, { start: 0, end: Math.max(0, dur - 0.05), fps: SCAN_FPS, model: 'lite' }, x => onProg?.(x), isCancelled);
+    fixSwaps(an.frames);
+    const ph = detectPhases(an.frames, an.w, an.h), T = k => an.frames[k].t;
+    if (ph.address != null && ph.finish != null) found = [T(ph.address) - CUT_PRE, T(ph.finish) + CUT_POST];
+    else if (ph.impact != null) found = [T(ph.impact) - 2.5, T(ph.impact) + 2.0];
+    if (found) found = [Math.max(0, found[0]), Math.min(dur, found[1])];
+  } catch (e) { if (e.message !== 'cancel') console.warn('swing scan', e); }
+  v.remove();
+  return found;
 }
 // 指定範囲だけを、隠した動画を再生しながらキャンバス経由で録画し直して新しいファイルにする（端末内で完結）
 function cutVideo(file, url, s, e, onProg) {
@@ -1228,7 +1234,9 @@ $('#file-input').addEventListener('change', e => {
 function openImport(file, opt = {}) {
   freeURLs(); importFile = file; show('v-import');
   const v = $('#import-video'); v.src = blobURL(file);
-  $('#imp-saverow').style.display = opt.recorded ? 'block' : 'none';
+  IMPCUT.key = ''; IMPCUT.file = null; IMPCUT.busy = null; IMPCUT.scan++; impSaveLabel();
+  $('#btn-imp-find').disabled = false; $('#btn-imp-find').textContent = 'スイング部分を自動で探す';
+  setSeg('impkeep', Pref.get('impKeep', 'cut'));
   if (opt.angle) $$('[data-seg="angle"] button').forEach(x => x.classList.toggle('on', x.dataset.v === opt.angle));
   setSeg('kind', opt.kind || Pref.get('kind', 'swing'));
   Object.assign(IMP, { ballTap: opt.redo ? opt.redo.ball0 : null, headTap: opt.redo ? opt.redo.headTap : null, auto: null, mode: 'head', redo: opt.redo || null });
@@ -1244,6 +1252,7 @@ function openImport(file, opt = {}) {
     $('#trim-start').value = Math.min(opt.trimStart || 0, Math.max(0, d - 0.5)).toFixed(2); $('#trim-end').value = (opt.trimEnd && opt.trimEnd <= d ? opt.trimEnd : d).toFixed(2); trimLabels();
     if (isPuttImport()) impToStart();
     if (opt.impact) toast('打球音の位置から、解析する範囲を自動で設定しました。', 3500);
+    impSaveLabel();
     if (d > 15) toast('長い動画です。スイング部分だけに範囲を絞ると速く正確になります。', 4000);
   };
 }
@@ -1268,7 +1277,60 @@ async function saveToPhotos(file) {
   setTimeout(() => URL.revokeObjectURL(u), 60000);
   return true;
 }
-$('#btn-save-photos').onclick = () => { if (importFile) saveToPhotos(importFile); };
+// ----- 取り込んだ動画のいらない部分を削除 -----
+// 解析範囲の外側は、解析時に切り落として、範囲だけの動画を保存する（「残す」を選べば元の動画のまま）。
+// 切り出しは撮影画面と同じく、端末内で再生しながら録画し直す。
+const IMPCUT = { key: '', file: null, busy: null, scan: 0 };
+function impRange() {
+  const v = $('#import-video'), d = isFinite(v.duration) ? v.duration : +$('#trim-end').max;
+  const s = +$('#trim-start').value, e = +$('#trim-end').value;
+  return { s, e, d, full: s < 0.05 && e > d - 0.05 };
+}
+const impWantCut = () => !isPuttImport() && segVal('impkeep') === 'cut' && !impRange().full;
+function impCutFile(onProg) {
+  const { s, e } = impRange(), key = `${s.toFixed(2)}-${e.toFixed(2)}`;
+  if (IMPCUT.key === key && IMPCUT.file) return Promise.resolve(IMPCUT.file);
+  if (IMPCUT.key === key && IMPCUT.busy) return IMPCUT.busy;
+  IMPCUT.key = key; IMPCUT.file = null;
+  const src = importFile, url = URL.createObjectURL(src);
+  const p = cutVideo(src, url, s, e, onProg).then(f => { URL.revokeObjectURL(url); if (IMPCUT.key === key && importFile === src) { IMPCUT.file = f; IMPCUT.busy = null; } return f; },
+    err => { URL.revokeObjectURL(url); if (IMPCUT.key === key) { IMPCUT.busy = null; IMPCUT.key = ''; } throw err; });
+  IMPCUT.busy = p; return p;
+}
+function impSaveLabel() {
+  const b = $('#btn-save-photos'); if (!b) return;
+  if (IMPCUT.busy) return;
+  const cut = !isPuttImport() && !impRange().full;
+  const ready = cut && IMPCUT.file && IMPCUT.key === `${impRange().s.toFixed(2)}-${impRange().e.toFixed(2)}`;
+  b.textContent = !cut ? '動画を写真に保存（共有）' : ready ? '準備できました：範囲だけを写真に保存' : '範囲だけを切り出して写真に保存';
+}
+$('#btn-save-photos').onclick = async () => {
+  if (!importFile) return;
+  if (isPuttImport() || impRange().full) { saveToPhotos(importFile); return; }
+  const b = $('#btn-save-photos');
+  const { s, e } = impRange(), key = `${s.toFixed(2)}-${e.toFixed(2)}`;
+  if (IMPCUT.key === key && IMPCUT.file) { saveToPhotos(IMPCUT.file); return; }
+  // 切り出しに数秒かかり、その間に共有シートを開ける時間が過ぎてしまうので、準備ができたらもう一度押してもらう
+  b.disabled = true;
+  try { await impCutFile(x => { b.textContent = `切り出し中… ${Math.round(x * 100)}%`; }); toast('切り出しました。もう一度押すと写真に保存できます。', 3500); }
+  catch (err) { console.warn(err); toast('切り出せませんでした', 4000); }
+  b.disabled = false; impSaveLabel();
+};
+$('#btn-imp-find').onclick = async () => {
+  if (!importFile || analyzing) return;
+  const b = $('#btn-imp-find'); b.disabled = true;
+  const my = ++IMPCUT.scan, url = URL.createObjectURL(importFile), v = $('#import-video');
+  const found = await findSwingRange(url, isFinite(v.duration) ? v.duration : 0, x => { b.textContent = `スイング部分を探しています… ${Math.round(x * 100)}%`; }, () => IMPCUT.scan !== my);
+  URL.revokeObjectURL(url);
+  if (IMPCUT.scan !== my) return;
+  b.disabled = false; b.textContent = 'スイング部分を自動で探す';
+  if (!found) { toast('スイングを見つけられませんでした。範囲を手で合わせてください。', 4000); return; }
+  $('#trim-start').value = found[0].toFixed(2); $('#trim-end').value = found[1].toFixed(2); trimLabels();
+  v.currentTime = found[0]; impSaveLabel();
+  toast('スイング部分に範囲を合わせました。', 3000);
+};
+$('[data-seg="impkeep"]').addEventListener('click', () => Pref.set('impKeep', segVal('impkeep')));
+for (const id of ['#trim-start', '#trim-end']) $(id).addEventListener('change', impSaveLabel);
 $('#btn-cancel').onclick = () => { cancelFlag = true; };
 $('#btn-analyze').onclick = async () => {
   if (analyzing || !importFile) return;
@@ -1278,9 +1340,24 @@ $('#btn-analyze').onclick = async () => {
   $('#btn-analyze').disabled = true; $('#btn-cancel').style.display = ''; $('#imp-progress').style.display = 'block';
   const prog = (r, s) => { $('#imp-bar').style.width = `${Math.round(r * 100)}%`; $('#imp-status').textContent = s; };
   try {
+    let saveFile = importFile, start = +$('#trim-start').value, end = +$('#trim-end').value;
+    if (impWantCut()) {
+      // 範囲の外を切り落とした動画を作り、それを解析・保存する
+      prog(0, 'いらない部分を削除しています…');
+      try {
+        saveFile = await impCutFile(x => prog(x, `いらない部分を削除しています… ${Math.round(x * 100)}%`));
+        if (cancelFlag) throw new Error('cancel');
+        v.onloadedmetadata = null; v.ondurationchange = null; // 範囲の初期設定をやり直さないように
+        v.src = blobURL(saveFile); v.dataset.cut = '1'; start = 0; end = 1e9;
+      } catch (e) {
+        if (e.message === 'cancel') throw e;
+        console.warn(e); saveFile = importFile; toast('切り出せなかったため、元の動画のまま保存します。', 4000);
+      }
+    }
     try { await v.play(); v.pause(); } catch (e) { /* iOS で読み込みを促す */ }
     await waitMeta(v);
-    const start = +$('#trim-start').value, end = Math.min(+$('#trim-end').value, (v.duration || 0) - 0.01);
+    if (saveFile !== importFile) end = await mediaDuration(v);
+    end = Math.min(end, (isFinite(v.duration) ? v.duration : end) - 0.01);
     const t0 = performance.now();
     const an = await analyzeVideo(v, { start, end, fps: +segVal('fps'), model: segVal('model') }, prog, () => cancelFlag);
     prog(1, '局面を検出しています…');
@@ -1290,12 +1367,15 @@ $('#btn-analyze').onclick = async () => {
     const ti = phases.top ?? phases.address ?? 0;
     await seek(v, rec.frames[ti].t);
     try { const c = document.createElement('canvas'); const s = 120 / Math.max(an.w, an.h); c.width = Math.round(an.w * s); c.height = Math.round(an.h * s); c.getContext('2d').drawImage(v, 0, 0, c.width, c.height); rec.thumb = c.toDataURL('image/jpeg', 0.7); } catch (e) { rec.thumb = null; }
-    await Store.putVideo(rec.id, importFile); await Store.put(rec);
+    await Store.putVideo(rec.id, saveFile); await Store.put(rec);
     toast(`解析が終わりました（${((performance.now() - t0) / 1000).toFixed(0)}秒）`);
     openAnalysis(rec);
   } catch (e) {
     if (e.message === 'cancel') toast('キャンセルしました'); else { console.error(e); toast(e.message || '解析に失敗しました', 5000); }
     $('#imp-progress').style.display = 'none';
+    // 切り出した動画に差し替えていたら、範囲の指定に合うよう元の動画に戻す
+    if (importFile && v.dataset.cut) { const t = +$('#trim-start').value; v.src = blobURL(importFile); v.addEventListener('loadeddata', () => { v.currentTime = t; }, { once: true }); }
+    delete v.dataset.cut;
   } finally {
     analyzing = false; $('#btn-analyze').disabled = false; $('#btn-cancel').style.display = 'none';
   }
@@ -1494,6 +1574,7 @@ function applyKind() {
   const t = $('#imp-title'), auto = /^(スイング|パット) \d/.test(t.value) || !t.value;
   if (auto) t.value = `${putt ? 'パット' : 'スイング'} ${new Date().toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}`;
   const v = $('#import-video'); if (putt && v.readyState >= 1) impToStart(); else drawImpTaps();
+  impSaveLabel();
 }
 $('[data-seg="kind"]').addEventListener('click', () => { Pref.set('kind', segVal('kind')); applyKind(); });
 // 解析用の小さめの画像に動画のコマを描く
