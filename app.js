@@ -1011,6 +1011,7 @@ function startReplay(file, opt) {
   R.state = 'replay'; recUI();
   $('#v-record').classList.add('replaying');
   $('#rec-replay-bar').hidden = false; $('#rec-replay-tag').hidden = false;
+  $('#btn-rec-save').textContent = '写真に保存（iCloud写真に同期）';
   const v = $('#rec-replay'); v.hidden = false;
   v.playbackRate = +segVal('rrate');
   const from = () => Math.min(opt.trimStart || 0, Math.max(0, (isFinite(v.duration) ? v.duration : 0) - 0.5));
@@ -1028,6 +1029,11 @@ function endReplay() {
   $('#rec-replay-bar').hidden = true; $('#rec-replay-tag').hidden = true;
 }
 $('[data-seg="rrate"]').addEventListener('click', () => { const v = $('#rec-replay'); v.playbackRate = +segVal('rrate'); Pref.set('recRate', segVal('rrate')); });
+$('#btn-rec-save').onclick = async () => {
+  if (!R.replay) return;
+  const r = R.replay;
+  if (await saveToPhotos(r.file) && R.replay === r) { r.saved = true; $('#btn-rec-save').textContent = '✓ 共有シートで保存しました（もう一度）'; }
+};
 $('#btn-rec-retake').onclick = () => {
   endReplay(); R.state = 'idle'; recUI();
   if (!R.stream) startCamera(); else { recInfo(); drawRecGuide(); }
@@ -1084,15 +1090,19 @@ for (const id of ['#trim-start', '#trim-end']) $(id).addEventListener('input', e
 // パター：開始位置を動かしたら指定し直し、終了位置を動かしたあとは開始のコマに戻す（ボールとヘッドは開始のコマで指定するため）
 $('#trim-start').addEventListener('change', () => { if (!isPuttImport()) return; IMP.ballTap = null; IMP.headTap = null; IMP.mode = 'head'; impToStart(); });
 $('#trim-end').addEventListener('change', () => { if (isPuttImport()) impToStart(); });
-$('#btn-save-photos').onclick = async () => {
-  if (!importFile) return;
-  const data = { files: [importFile] };
+// 撮った動画を共有シートで渡す。iPhoneでは「ビデオを保存」で写真アプリに入り、iCloud写真がオンならそのままiCloudに同期される。
+// Safariのウェブアプリは写真やiCloudに黙って書き込めず、共有シートもボタンを押した操作の中でしか開けないため、ワンタップは必要。
+async function saveToPhotos(file) {
+  const data = { files: [file] };
   if (navigator.canShare?.(data)) {
-    try { await navigator.share(data); } catch (e) { if (e.name !== 'AbortError') toast('保存できませんでした', 4000); }
-  } else {
-    const a = document.createElement('a'); a.href = blobURL(importFile); a.download = importFile.name; document.body.appendChild(a); a.click(); a.remove();
+    try { await navigator.share(data); return true; } catch (e) { if (e.name !== 'AbortError') toast('保存できませんでした', 4000); return false; }
   }
-};
+  const u = URL.createObjectURL(file);
+  const a = document.createElement('a'); a.href = u; a.download = file.name; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(u), 60000);
+  return true;
+}
+$('#btn-save-photos').onclick = () => { if (importFile) saveToPhotos(importFile); };
 $('#btn-cancel').onclick = () => { cancelFlag = true; };
 $('#btn-analyze').onclick = async () => {
   if (analyzing || !importFile) return;
