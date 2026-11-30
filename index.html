@@ -43,6 +43,9 @@ header .back{padding:0 12px}
 .stage{position:relative;background:#000;width:100%;overflow:hidden;touch-action:none}
 .stage video{display:block;width:100%;height:100%;object-fit:contain}
 .stage canvas{position:absolute;inset:0;width:100%;height:100%}
+.stage video.mirror{transform:scaleX(-1)}
+.rec-flip{position:absolute;left:8px;bottom:8px;width:44px;height:44px;border-radius:50%;border:0;background:rgba(0,0,0,.55);color:#fff;font-size:22px;line-height:44px;padding:0}
+.rec-flip:disabled{opacity:.35}
 .pair{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:4px}
 .pair .lbl{position:absolute;left:6px;top:6px;background:rgba(0,0,0,.55);border-radius:8px;padding:0 8px;font-size:13px;font-weight:700}
 .bar{display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:8px 12px}
@@ -137,16 +140,17 @@ th:first-child,td:first-child{text-align:left}
 <!-- 撮影 -->
 <section class="view" id="v-record">
   <header><button class="back" data-back>‹ 戻る</button><h1>撮影</h1></header>
-  <div class="stage" id="rec-stage"><video id="rec-video" playsinline muted autoplay></video><canvas id="rec-canvas"></canvas><div class="rec-count" id="rec-count"></div><div class="rec-badge" id="rec-badge"><i></i><span id="rec-elapsed">0.0秒</span><span class="rec-meter" id="rec-meter" hidden><b></b></span></div></div>
+  <div class="stage" id="rec-stage"><video id="rec-video" playsinline muted autoplay></video><canvas id="rec-canvas"></canvas><div class="rec-count" id="rec-count"></div><div class="rec-badge" id="rec-badge"><i></i><span id="rec-elapsed">0.0秒</span><span class="rec-meter" id="rec-meter" hidden><b></b></span></div><button class="rec-flip" id="btn-rec-flip" aria-label="カメラの前後を切り替え">⇄</button></div>
   <div class="pad">
     <div class="mute" id="rec-info" style="text-align:center">カメラを準備しています…</div>
     <div style="margin:12px 0"><button class="recbtn" id="btn-rec-go" aria-label="撮影開始"></button></div>
+    <div class="field"><label>カメラ</label><div class="seg" data-seg="rcam"><button data-v="user" class="on">自撮り（画面側）</button><button data-v="environment">背面</button></div></div>
     <div class="field"><label>録画の始め方</label><div class="seg s4" data-seg="rstart"><button data-v="pose" class="on">構えたら</button><button data-v="0">すぐ</button><button data-v="5">5秒後</button><button data-v="10">10秒後</button></div></div>
     <div class="field"><label>録画の止め方</label><div class="seg s4" data-seg="rstop"><button data-v="sound" class="on">打球音</button><button data-v="5">5秒</button><button data-v="8">8秒</button><button data-v="0">手動</button></div></div>
     <div class="field" id="rsens-field"><label>打球音の感度（周りの打球音で止まるときは「低」）</label><div class="seg s3" data-seg="rsens"><button data-v="0.12">高</button><button data-v="0.25" class="on">中</button><button data-v="0.45">低</button></div></div>
     <div class="field"><label>コマ数（カメラが対応していれば）</label><div class="seg" data-seg="rfps"><button data-v="60" class="on">60コマ/秒</button><button data-v="30">30コマ/秒</button></div></div>
     <div class="field"><label>ガイド線</label><div class="seg s4" data-seg="rguide"><button data-v="dtl" class="on">後方</button><button data-v="faceOn">正面</button><button data-v="putt">パター</button><button data-v="none">なし</button></div></div>
-    <p class="mute"><span id="rec-tip-swing">三脚で固定し、頭から足先まで全身がガイドの枠に入るように置いてください。</span><span id="rec-tip-putt" hidden>パターは、スマホアームなどでボールの真上（高さ約1m）に横向きで固定し、目標の方向を画面の左右に合わせてください。「構えたら」はパターでは使えないので、タイマーか「すぐ」で始めてください。</span>撮影中は画面が消えません。「構えたら」は、ボタンを押したあと打席でアドレスして約1秒止まると録画が始まります。「打球音」は、インパクトの音を拾ってから2.5秒後に止まり、スイング部分を自動で切り出します（音がしないときは15秒で止まります）。スロー撮影（120/240コマ）はこの画面ではできないので、標準カメラで撮って「＋ 動画」から取り込んでください。</p>
+    <p class="mute">自撮りカメラのプレビューは鏡のように左右反転して表示しますが、保存される動画と解析は反転しない実際の向きです（右打ちは右打ちのまま記録されます）。<span id="rec-tip-swing">三脚で固定し、頭から足先まで全身がガイドの枠に入るように置いてください。</span><span id="rec-tip-putt" hidden>パターは、スマホアームなどでボールの真上（高さ約1m）に横向きで固定し、目標の方向を画面の左右に合わせてください。「構えたら」はパターでは使えないので、タイマーか「すぐ」で始めてください。</span>撮影中は画面が消えません。「構えたら」は、ボタンを押したあと打席でアドレスして約1秒止まると録画が始まります。「打球音」は、インパクトの音を拾ってから2.5秒後に止まり、スイング部分を自動で切り出します（音がしないときは15秒で止まります）。スロー撮影（120/240コマ）はこの画面ではできないので、標準カメラで撮って「＋ 動画」から取り込んでください。</p>
   </div>
 </section>
 
