@@ -679,7 +679,7 @@ $('#btn-compare-go').onclick = async () => {
 // ---------- 撮影 ----------
 // getUserMedia でカメラ映像を出し、MediaRecorder で録画する。撮った動画は取り込み画面へ渡すだけで、外部には送らない。
 // 始め方：構えて静止したら自動（骨格検出）／すぐ／タイマー。止め方：打球音を検出して2.5秒後（マイク）／秒数／手動。
-const R = { stream: null, recorder: null, chunks: [], state: 'idle', timer: 0, stopTimer: 0, raf: 0, wake: null, audio: null, t0: 0, fps: 0, fpsCb: 0, mic: null, impactAt: 0, poseLoop: 0, poseHist: [] };
+const R = { mirror: false, stream: null, recorder: null, chunks: [], state: 'idle', timer: 0, stopTimer: 0, raf: 0, wake: null, audio: null, t0: 0, fps: 0, fpsCb: 0, mic: null, impactAt: 0, poseLoop: 0, poseHist: [] };
 const POST_IMPACT = 2.5, SOUND_MAX = 15, PRE_IMPACT = 3.0;
 $('#btn-record').onclick = openRecord;
 const recShown = () => $('#v-record').classList.contains('show');
@@ -687,7 +687,7 @@ const wantMic = () => segVal('rstop') === 'sound';
 async function openRecord() {
   leaveCurrent(); freeURLs(); show('v-record');
   leaveHook = closeRecord;
-  R.state = 'idle'; recUI();
+  R.state = 'idle'; setSeg('rcam', Pref.get('recCam', 'user')); recUI();
   if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) { $('#rec-info').textContent = 'このブラウザではアプリ内撮影が使えません。標準カメラで撮って「＋ 動画」から取り込んでください。'; return; }
   await startCamera();
   requestWake();
@@ -697,7 +697,8 @@ async function startCamera() {
   stopCamera();
   $('#rec-info').textContent = 'カメラを準備しています…';
   const fps = +segVal('rfps');
-  const want = { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: fps } };
+  const cam = segVal('rcam'); // 三脚で自分を撮るので、既定は自撮り（画面側）カメラ
+  const want = { facingMode: { ideal: cam }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: fps } };
   const audio = wantMic() ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false } : false;
   try {
     R.stream = await navigator.mediaDevices.getUserMedia({ video: want, audio });
@@ -715,6 +716,11 @@ async function startCamera() {
     }
   }
   const v = $('#rec-video'); v.srcObject = new MediaStream(R.stream.getVideoTracks()); // プレビューは映像だけ（音が鳴らないように）
+  // 自撮りカメラは鏡と同じ向きの方が立ち位置を合わせやすいので、プレビューだけ左右反転する。
+  // カメラから来る映像そのもの（＝録画される動画・骨格検出の入力）は反転していないので、保存・解析の左右は実際の向きのまま。
+  const fm = R.stream.getVideoTracks()[0]?.getSettings().facingMode;
+  R.mirror = fm ? fm === 'user' : cam === 'user';
+  v.classList.toggle('mirror', R.mirror);
   try { await v.play(); } catch (e) { /* autoplay 属性で再生される */ }
   v.onresize = recLayout; v.onloadedmetadata = recLayout;
   recLayout(); measureFps();
@@ -787,6 +793,8 @@ function drawRecGuide(pose) {
     c.restore();
   }
   // 「構えたら」の待機中は、検出した骨格を薄く重ねて、認識できているかを見せる
+  // 骨格は反転していない映像から検出しているので、反転したプレビューに合わせて左右を反転して描く
+  if (pose && pose.p && R.mirror) { c.translate(W, 0); c.scale(-1, 1); }
   if (pose && pose.p) drawSkeleton(c, pose.p, W, H, { alpha: 0.8, width: 2.5, ...(pose.ready ? { colorL: '#7fdc8e', colorR: '#7fdc8e' } : {}) });
 }
 $('[data-seg="rguide"]').addEventListener('click', () => {
@@ -797,6 +805,16 @@ $('[data-seg="rguide"]').addEventListener('click', () => {
   requestAnimationFrame(() => drawRecGuide());
 });
 $('[data-seg="rfps"]').addEventListener('click', () => { if (R.state === 'idle' && recShown()) startCamera(); });
+$('[data-seg="rcam"]').addEventListener('click', () => {
+  Pref.set('recCam', segVal('rcam'));
+  if (R.state === 'idle' && recShown()) startCamera();
+});
+$('#btn-rec-flip').onclick = () => {
+  if (R.state !== 'idle') return;
+  setSeg('rcam', segVal('rcam') === 'user' ? 'environment' : 'user');
+  Pref.set('recCam', segVal('rcam'));
+  startCamera();
+};
 $('[data-seg="rstop"]').addEventListener('click', () => {
   $('#rsens-field').style.display = wantMic() ? '' : 'none';
   // マイクの要否が変わったらカメラを取り直す
@@ -807,6 +825,7 @@ function recUI() {
   const busy = R.state !== 'idle';
   const b = $('#btn-rec-go'); b.classList.toggle('on', busy); b.setAttribute('aria-label', busy ? '止める' : '撮影開始');
   $$('[data-seg^="r"] button').forEach(x => x.disabled = busy);
+  $('#btn-rec-flip').disabled = busy;
   $('#rec-badge').style.display = R.state === 'rec' ? 'block' : 'none';
   $('#rec-meter').hidden = !(R.state === 'rec' && R.mic);
   if (R.state !== 'count') $('#rec-count').style.display = 'none';
