@@ -47,6 +47,7 @@ header .back{padding:0 12px}
 .rec-flip{position:absolute;left:8px;bottom:8px;width:44px;height:44px;border-radius:50%;border:0;background:rgba(0,0,0,.55);color:#fff;font-size:22px;line-height:44px;padding:0}
 .rec-flip:disabled{opacity:.35}
 #rec-replay{position:absolute;inset:0;background:#000}
+.stage video#rec-replay[hidden]{display:none}
 .rec-replay-tag{position:absolute;left:8px;top:8px;background:rgba(0,0,0,.6);border-radius:8px;padding:2px 10px;font-size:13px;font-weight:700;pointer-events:none}
 #v-record.replaying #rec-canvas,#v-record.replaying .rec-flip,#v-record.replaying #rec-live{display:none}
 .pair{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:4px}
@@ -274,6 +275,6 @@ th:first-child,td:first-child{text-align:left}
 <div class="toast" id="toast"></div>
 
 <!-- 更新のたびに v= を変えて、古い app.js がキャッシュから読まれないようにする -->
-<script type="module" src="app.js?v=20261130rec"></script>
+<script type="module" src="app.js?v=20261130fix"></script>
 </body>
 </html>
