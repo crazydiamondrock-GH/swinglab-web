@@ -148,6 +148,12 @@ th:first-child,td:first-child{text-align:left}
     <div class="mute" id="rec-info" style="text-align:center">カメラを準備しています…</div>
     <div style="margin:12px 0" id="rec-live"><button class="recbtn" id="btn-rec-go" aria-label="撮影開始"></button></div>
     <div id="rec-replay-bar" hidden style="margin:12px 0">
+      <div class="field" id="rec-trim" hidden><label>スイング以外の部分</label><div class="seg" data-seg="rkeep"><button data-v="swing" class="on">削除する</button><button data-v="all">全部残す</button></div>
+        <div id="rtrim-rows" style="margin-top:6px">
+          <div class="row"><span class="time" style="width:4.5em">開始</span><input type="range" id="rtrim-start" min="0" max="1" step="0.01" value="0" class="grow"><span class="time" id="rtrim-start-l">0.00秒</span></div>
+          <div class="row"><span class="time" style="width:4.5em">終了</span><input type="range" id="rtrim-end" min="0" max="1" step="0.01" value="1" class="grow"><span class="time" id="rtrim-end-l">0.00秒</span></div>
+        </div>
+        <div class="mute" id="rtrim-info"></div></div>
       <div class="field"><label>リプレイの速さ</label><div class="seg s4" data-seg="rrate"><button data-v="1" class="on">等速</button><button data-v="0.5">1/2</button><button data-v="0.25">1/4</button><button data-v="0.125">1/8</button></div></div>
       <div style="margin-bottom:8px"><button id="btn-rec-save" style="width:100%">写真に保存（iCloud写真に同期）</button></div>
       <div class="row"><button class="grow" id="btn-rec-retake">撮り直す</button><button class="primary grow" id="btn-rec-use">この動画を解析へ</button></div>
@@ -268,6 +274,6 @@ th:first-child,td:first-child{text-align:left}
 <div class="toast" id="toast"></div>
 
 <!-- 更新のたびに v= を変えて、古い app.js がキャッシュから読まれないようにする -->
-<script type="module" src="app.js?v=20261128pt"></script>
+<script type="module" src="app.js?v=20261130rec"></script>
 </body>
 </html>
