@@ -679,7 +679,7 @@ $('#btn-compare-go').onclick = async () => {
 // ---------- 撮影 ----------
 // getUserMedia でカメラ映像を出し、MediaRecorder で録画する。撮った動画は取り込み画面へ渡すだけで、外部には送らない。
 // 始め方：構えて静止したら自動（骨格検出）／すぐ／タイマー。止め方：打球音を検出して2.5秒後（マイク）／秒数／手動。
-const R = { mirror: false, stream: null, recorder: null, chunks: [], state: 'idle', timer: 0, stopTimer: 0, raf: 0, wake: null, audio: null, t0: 0, fps: 0, fpsCb: 0, mic: null, impactAt: 0, poseLoop: 0, poseHist: [] };
+const R = { replay: null, mirror: false, stream: null, recorder: null, chunks: [], state: 'idle', timer: 0, stopTimer: 0, raf: 0, wake: null, audio: null, t0: 0, fps: 0, fpsCb: 0, mic: null, impactAt: 0, poseLoop: 0, poseHist: [] };
 const POST_IMPACT = 2.5, SOUND_MAX = 15, PRE_IMPACT = 3.0;
 $('#btn-record').onclick = openRecord;
 const recShown = () => $('#v-record').classList.contains('show');
@@ -687,7 +687,7 @@ const wantMic = () => segVal('rstop') === 'sound';
 async function openRecord() {
   leaveCurrent(); freeURLs(); show('v-record');
   leaveHook = closeRecord;
-  R.state = 'idle'; setSeg('rcam', Pref.get('recCam', 'user')); recUI();
+  R.state = 'idle'; setSeg('rcam', Pref.get('recCam', 'user')); setSeg('rrate', Pref.get('recRate', '1')); recUI();
   if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) { $('#rec-info').textContent = 'このブラウザではアプリ内撮影が使えません。標準カメラで撮って「＋ 動画」から取り込んでください。'; return; }
   await startCamera();
   requestWake();
@@ -733,6 +733,7 @@ function stopCamera() {
   R.fpsCb = 0;
 }
 function closeRecord() {
+  endReplay();
   clearInterval(R.timer); clearTimeout(R.stopTimer); cancelAnimationFrame(R.raf);
   if (R.recorder && R.recorder.state !== 'inactive') { R.recorder.onstop = null; R.recorder.stop(); }
   R.recorder = null; R.state = 'idle';
@@ -767,7 +768,7 @@ function measureFps() {
   R.fpsCb = v.requestVideoFrameCallback(cb);
 }
 function drawRecGuide(pose) {
-  const cv = $('#rec-canvas'); if (!recShown()) return;
+  const cv = $('#rec-canvas'); if (!recShown() || R.state === 'replay') return;
   const { c, W, H } = prepCanvas(cv); if (!W) return;
   const g = segVal('rguide');
   if (g === 'putt') {
@@ -824,7 +825,7 @@ $('[data-seg="rstop"]').addEventListener('click', () => {
 function recUI() {
   const busy = R.state !== 'idle';
   const b = $('#btn-rec-go'); b.classList.toggle('on', busy); b.setAttribute('aria-label', busy ? '止める' : '撮影開始');
-  $$('[data-seg^="r"] button').forEach(x => x.disabled = busy);
+  $$('[data-seg^="r"]:not([data-seg="rrate"]):not([data-seg="rkeep"]) button').forEach(x => x.disabled = busy);
   $('#btn-rec-flip').disabled = busy;
   $('#rec-badge').style.display = R.state === 'rec' ? 'block' : 'none';
   $('#rec-meter').hidden = !(R.state === 'rec' && R.mic);
@@ -995,19 +996,228 @@ function finishRecording() {
   const angle = segVal('rguide');
   // 打球音を拾えたときは、インパクトの3秒前から最後までを解析範囲の初期値にする
   const trimStart = R.impactAt ? Math.max(0, R.impactAt - PRE_IMPACT) : 0;
-  leaveHook = null; closeRecord();
-  if (angle === 'putt') openImport(file, { recorded: true, kind: 'putt', trimStart, impact: !!R.impactAt });
-  else openImport(file, { recorded: true, kind: 'swing', angle: angle === 'none' ? null : angle, trimStart, impact: !!R.impactAt });
+  const opt = angle === 'putt' ? { recorded: true, kind: 'putt', trimStart, impact: !!R.impactAt }
+    : { recorded: true, kind: 'swing', angle: angle === 'none' ? null : angle, trimStart, impact: !!R.impactAt };
   R.impactAt = 0;
+  startReplay(file, opt);
 }
+
+// ----- 録画直後のリプレイと、スイング以外の切り落とし -----
+// 撮った動画をその場で繰り返し再生する。カメラは止めずにおき、「撮り直す」ですぐ次を撮れるようにする。
+// リプレイは保存される動画そのもの（左右反転しない実際の向き）を映す。
+// あわせて、骨格検出（軽量モデル・10コマ/秒）でアドレス〜フィニッシュを探し、その前後だけを残した動画を端末内で作る。
+// 写真への保存と解析には、切り出した動画を使う（「全部残す」にすれば元の動画のまま）。
+const CUT_PRE = 0.6, CUT_POST = 0.8, SCAN_FPS = 10;
+function startReplay(file, opt) {
+  stopPoseWatch(); stopMic();
+  R.replay = { file, opt, url: URL.createObjectURL(file), dur: 0, range: null, cut: null, cutKey: '', cutting: null, scanning: false, gen: (R.replay?.gen || 0) + 1 };
+  R.state = 'replay'; recUI();
+  $('#v-record').classList.add('replaying');
+  $('#rec-replay-bar').hidden = false; $('#rec-replay-tag').hidden = false; $('#rec-trim').hidden = true;
+  $('#btn-rec-save').textContent = '写真に保存（iCloud写真に同期）';
+  setSeg('rkeep', Pref.get('recKeep', 'swing'));
+  const v = $('#rec-replay'); v.hidden = false;
+  const r = R.replay;
+  v.onloadedmetadata = async () => {
+    v.onloadedmetadata = null;
+    r.dur = await mediaDuration(v);
+    if (R.replay !== r) return;
+    // 打球音を拾えたときは、とりあえず打球の3秒前から最後までにしておき、骨格で見つかったら置き換える
+    const s0 = Math.min(opt.trimStart || 0, Math.max(0, r.dur - 0.5));
+    setReplayRange(s0, r.dur);
+    replayFromStart();
+    scanSwingRange(r);
+  };
+  // 範囲の終わりまで行ったら、少し止めてから範囲の頭に戻って繰り返す
+  v.ontimeupdate = () => { if (R.replay && R.replay.range && v.currentTime >= R.replay.range[1] - 0.02 && !v.paused) loopReplay(); };
+  v.onended = loopReplay;
+  v.src = r.url;
+  $('#rec-info').textContent = '撮った動画を再生しています。';
+}
+function loopReplay() {
+  const v = $('#rec-replay'); if (R.state !== 'replay' || R.replay?.looping) return;
+  v.pause(); R.replay.looping = true;
+  setTimeout(() => { if (R.state !== 'replay' || !R.replay) return; R.replay.looping = false; replayFromStart(); }, 700);
+}
+function replayFromStart() {
+  const v = $('#rec-replay'), r = R.replay; if (!r) return;
+  v.currentTime = keepRange()[0]; v.playbackRate = +segVal('rrate'); v.play().catch(() => {});
+}
+// 再生・保存に使う範囲（「全部残す」なら動画全体）
+function keepRange() {
+  const r = R.replay; if (!r || !r.range) return [0, r?.dur || 0];
+  return segVal('rkeep') === 'all' ? [0, r.dur] : r.range;
+}
+function setReplayRange(s, e) {
+  const r = R.replay; if (!r) return;
+  r.range = [Math.max(0, s), Math.min(r.dur, e)];
+  for (const id of ['#rtrim-start', '#rtrim-end']) $(id).max = r.dur.toFixed(2);
+  $('#rtrim-start').value = r.range[0].toFixed(2); $('#rtrim-end').value = r.range[1].toFixed(2);
+  rtrimLabels();
+}
+function rtrimLabels() {
+  const r = R.replay; if (!r || !r.range) return;
+  $('#rtrim-start-l').textContent = F.sec(r.range[0]); $('#rtrim-end-l').textContent = F.sec(r.range[1]);
+  const all = segVal('rkeep') === 'all';
+  $('#rtrim-rows').hidden = all;
+  const [s, e] = keepRange();
+  $('#rtrim-info').textContent = all ? `動画全体（${F.sec(r.dur)}）を残します。` : `${F.sec(e - s)}を残し、前後の${F.sec(Math.max(0, r.dur - (e - s)))}を削除します。`;
+}
+// 長さが分からない（Infinity の）動画は末尾へ飛ばして確定させる
+function mediaDuration(v) {
+  return new Promise(res => {
+    if (isFinite(v.duration) && v.duration > 0) return res(v.duration);
+    const done = () => { if (!isFinite(v.duration)) return; v.removeEventListener('durationchange', done); v.currentTime = 0; res(v.duration); };
+    v.addEventListener('durationchange', done); v.currentTime = 1e7;
+    setTimeout(() => { v.removeEventListener('durationchange', done); res(isFinite(v.duration) ? v.duration : 0); }, 4000);
+  });
+}
+function hiddenVideo(url) {
+  const v = document.createElement('video');
+  v.muted = true; v.playsInline = true; v.setAttribute('playsinline', ''); v.preload = 'auto';
+  // 画面外でも iOS がコマを描くように、見えない大きさで DOM に置く
+  v.style.cssText = 'position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none';
+  document.body.appendChild(v); v.src = url;
+  return v;
+}
+async function scanSwingRange(r) {
+  r.scanning = true; $('#rec-trim').hidden = false; saveBtnState();
+  const info = $('#rtrim-info'); info.textContent = 'スイング部分を探しています…';
+  const v = hiddenVideo(r.url);
+  let found = null;
+  try {
+    try { await v.play(); v.pause(); } catch (e) { /* iOS で読み込みを促す */ }
+    await waitMeta(v);
+    const dur = r.dur || await mediaDuration(v);
+    const an = await analyzeVideo(v, { start: 0, end: Math.max(0, dur - 0.05), fps: SCAN_FPS, model: 'lite' },
+      (x) => { if (R.replay === r) info.textContent = `スイング部分を探しています… ${Math.round(x * 100)}%`; }, () => R.replay !== r);
+    fixSwaps(an.frames);
+    const ph = detectPhases(an.frames, an.w, an.h), T = k => an.frames[k].t;
+    if (ph.address != null && ph.finish != null) found = [T(ph.address) - CUT_PRE, T(ph.finish) + CUT_POST];
+    else if (ph.impact != null) found = [T(ph.impact) - 2.5, T(ph.impact) + 2.0];
+  } catch (e) { if (e.message !== 'cancel') console.warn('swing scan', e); }
+  v.remove();
+  if (R.replay !== r) return;
+  r.scanning = false;
+  if (found) { setReplayRange(found[0], found[1]); replayFromStart(); toast('スイング部分を見つけました。前後は削除します。', 3000); }
+  else toast('スイングを見つけられませんでした。残す範囲を手で合わせてください。', 4000);
+  rtrimLabels();
+  prepareCut();
+}
+// 指定範囲だけを、隠した動画を再生しながらキャンバス経由で録画し直して新しいファイルにする（端末内で完結）
+function cutVideo(file, url, s, e, onProg) {
+  return new Promise(async (resolve, reject) => {
+    const v = hiddenVideo(url);
+    const fail = err => { v.remove(); reject(err); };
+    try {
+      try { await v.play(); v.pause(); } catch (x) { /* 無視 */ }
+      await waitMeta(v);
+      const cv = document.createElement('canvas'); cv.width = v.videoWidth; cv.height = v.videoHeight;
+      const c = cv.getContext('2d');
+      if (!cv.captureStream) throw new Error('この端末では切り出しができません');
+      await seek(v, s); c.drawImage(v, 0, 0);
+      const stream = cv.captureStream(60), mime = pickMime();
+      const rec = new MediaRecorder(stream, { ...(mime ? { mimeType: mime } : {}), videoBitsPerSecond: 16e6 });
+      const chunks = []; rec.ondataavailable = ev => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+      rec.onstop = () => {
+        v.remove(); stream.getTracks().forEach(t => t.stop());
+        const type = rec.mimeType || chunks[0]?.type || file.type || 'video/mp4';
+        const name = file.name.replace(/\.\w+$/, '') + `-swing.${type.includes('mp4') ? 'mp4' : 'webm'}`;
+        resolve(new File(chunks, name, { type }));
+      };
+      let stopped = false;
+      const stop = () => { if (stopped) return; stopped = true; v.pause(); setTimeout(() => rec.stop(), 120); };
+      const draw = () => {
+        if (stopped) return;
+        c.drawImage(v, 0, 0); onProg?.(Math.min(1, (v.currentTime - s) / Math.max(0.01, e - s)));
+        if (v.currentTime >= e || v.ended) { stop(); return; }
+        if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(draw); else requestAnimationFrame(draw);
+      };
+      v.onended = stop;
+      rec.start(500);
+      await v.play();
+      if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(draw); else requestAnimationFrame(draw);
+      setTimeout(stop, (e - s + 5) * 1000); // 念のため
+    } catch (err) { fail(err); }
+  });
+}
+// 範囲が決まったら、保存・解析用の切り出しを先に作っておく（共有シートはタップ直後にしか開けないため）
+function prepareCut() {
+  const r = R.replay; if (!r || r.scanning) return Promise.resolve(r?.file);
+  const [s, e] = keepRange();
+  if (segVal('rkeep') === 'all' || (s < 0.05 && e > r.dur - 0.05)) { saveBtnState(); return Promise.resolve(r.file); }
+  const key = `${s.toFixed(2)}-${e.toFixed(2)}`;
+  if (r.cutKey === key && (r.cut || r.cutting)) return r.cut ? Promise.resolve(r.cut) : r.cutting;
+  r.cutKey = key; r.cut = null;
+  const p = cutVideo(r.file, r.url, s, e, x => { if (R.replay === r && r.cutKey === key) $('#btn-rec-save').textContent = `スイング部分を切り出し中… ${Math.round(x * 100)}%`; })
+    .then(f => { if (r.cutKey !== key) return r.cutting; r.cut = f; r.cutting = null; if (R.replay === r) saveBtnState(); return f; })
+    .catch(err => { console.warn('cut', err); r.cutting = null; r.cutKey = ''; if (R.replay === r) { toast('切り出せなかったため、元の動画のまま使います。', 4000); saveBtnState(true); } return r.file; });
+  r.cutting = p; saveBtnState();
+  return p;
+}
+function saveBtnState(failed) {
+  const r = R.replay; if (!r) return;
+  const b = $('#btn-rec-save'), wait = !!r.cutting || r.scanning;
+  b.disabled = wait;
+  if (wait) { if (r.scanning) b.textContent = 'スイング部分を探しています…'; return; }
+  b.textContent = r.saved ? '✓ 共有シートで保存しました（もう一度）' : (r.cut && !failed ? '写真に保存（スイング部分だけ・iCloud写真に同期）' : '写真に保存（iCloud写真に同期）');
+}
+function currentReplayFile() { const r = R.replay; return r ? (segVal('rkeep') === 'all' ? r.file : (r.cut || r.file)) : null; }
+function endReplay() {
+  const v = $('#rec-replay'); v.onended = null; v.ontimeupdate = null; v.onloadedmetadata = null; v.pause(); v.removeAttribute('src'); v.load(); v.hidden = true;
+  if (R.replay) URL.revokeObjectURL(R.replay.url);
+  R.replay = null;
+  $('#v-record').classList.remove('replaying');
+  $('#rec-replay-bar').hidden = true; $('#rec-replay-tag').hidden = true;
+  $('#btn-rec-save').disabled = false;
+}
+$('[data-seg="rrate"]').addEventListener('click', () => { const v = $('#rec-replay'); v.playbackRate = +segVal('rrate'); Pref.set('recRate', segVal('rrate')); });
+$('[data-seg="rkeep"]').addEventListener('click', () => { Pref.set('recKeep', segVal('rkeep')); rtrimLabels(); replayFromStart(); prepareCut(); });
+for (const id of ['#rtrim-start', '#rtrim-end']) {
+  $(id).addEventListener('input', ev => {
+    const r = R.replay; if (!r || !r.range) return;
+    let s = +$('#rtrim-start').value, e = +$('#rtrim-end').value;
+    if (e - s < 0.5) { if (ev.target.id === 'rtrim-start') s = Math.max(0, e - 0.5); else e = Math.min(r.dur, s + 0.5); }
+    r.range = [s, e]; $('#rtrim-start').value = s; $('#rtrim-end').value = e; rtrimLabels();
+    const v = $('#rec-replay'); v.pause(); v.currentTime = ev.target.id === 'rtrim-start' ? s : e;
+  });
+  $(id).addEventListener('change', () => { replayFromStart(); prepareCut(); });
+}
+$('#btn-rec-save').onclick = async () => {
+  const r = R.replay; if (!r || r.cutting || r.scanning) return;
+  const f = currentReplayFile();
+  if (await saveToPhotos(f) && R.replay === r) { r.saved = true; saveBtnState(); }
+};
+$('#btn-rec-retake').onclick = () => {
+  endReplay(); R.state = 'idle'; recUI();
+  if (!R.stream) startCamera(); else { recInfo(); drawRecGuide(); }
+};
+$('#btn-rec-use').onclick = async () => {
+  const r = R.replay; if (!r) return;
+  const b = $('#btn-rec-use'); b.disabled = true;
+  let file = r.file, opt = r.opt;
+  if (segVal('rkeep') !== 'all' && r.range) {
+    if (r.scanning) { b.textContent = 'スイング部分を探しています…'; while (R.replay === r && r.scanning) await new Promise(ok => setTimeout(ok, 200)); }
+    if (R.replay !== r) { b.disabled = false; b.textContent = 'この動画を解析へ'; return; }
+    b.textContent = '切り出しています…';
+    file = await prepareCut();
+    // 切り出した動画は全体がスイングなので、解析範囲は最初から最後まで
+    if (file !== r.file) opt = { ...opt, trimStart: 0, impact: false };
+    else opt = { ...opt, trimStart: keepRange()[0], trimEnd: keepRange()[1] };
+  }
+  b.disabled = false; b.textContent = 'この動画を解析へ';
+  if (R.replay !== r) return;
+  leaveHook = null; closeRecord();
+  openImport(file, opt);
+};
 async function requestWake() {
   try { if (navigator.wakeLock && !R.wake) { R.wake = await navigator.wakeLock.request('screen'); R.wake.addEventListener('release', () => { R.wake = null; }); } } catch (e) { R.wake = null; }
 }
 function releaseWake() { try { R.wake?.release(); } catch (e) { /* 無視 */ } R.wake = null; }
 document.addEventListener('visibilitychange', () => {
   if (!recShown()) return;
-  if (document.hidden) { if (R.state === 'rec') stopRecording(); else if (R.state === 'count' || R.state === 'wait') cancelArm(); }
-  else { requestWake(); if (!R.stream && R.state === 'idle') startCamera(); }
+  if (document.hidden) { if (R.state === 'replay') $('#rec-replay').pause(); else if (R.state === 'rec') stopRecording(); else if (R.state === 'count' || R.state === 'wait') cancelArm(); }
+  else { requestWake(); if (R.state === 'replay') $('#rec-replay').play().catch(() => {}); else if (!R.stream && R.state === 'idle') startCamera(); }
 });
 
 // ---------- 取り込み ----------
@@ -1046,15 +1256,19 @@ for (const id of ['#trim-start', '#trim-end']) $(id).addEventListener('input', e
 // パター：開始位置を動かしたら指定し直し、終了位置を動かしたあとは開始のコマに戻す（ボールとヘッドは開始のコマで指定するため）
 $('#trim-start').addEventListener('change', () => { if (!isPuttImport()) return; IMP.ballTap = null; IMP.headTap = null; IMP.mode = 'head'; impToStart(); });
 $('#trim-end').addEventListener('change', () => { if (isPuttImport()) impToStart(); });
-$('#btn-save-photos').onclick = async () => {
-  if (!importFile) return;
-  const data = { files: [importFile] };
+// 撮った動画を共有シートで渡す。iPhoneでは「ビデオを保存」で写真アプリに入り、iCloud写真がオンならそのままiCloudに同期される。
+// Safariのウェブアプリは写真やiCloudに黙って書き込めず、共有シートもボタンを押した操作の中でしか開けないため、ワンタップは必要。
+async function saveToPhotos(file) {
+  const data = { files: [file] };
   if (navigator.canShare?.(data)) {
-    try { await navigator.share(data); } catch (e) { if (e.name !== 'AbortError') toast('保存できませんでした', 4000); }
-  } else {
-    const a = document.createElement('a'); a.href = blobURL(importFile); a.download = importFile.name; document.body.appendChild(a); a.click(); a.remove();
+    try { await navigator.share(data); return true; } catch (e) { if (e.name !== 'AbortError') toast('保存できませんでした', 4000); return false; }
   }
-};
+  const u = URL.createObjectURL(file);
+  const a = document.createElement('a'); a.href = u; a.download = file.name; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(u), 60000);
+  return true;
+}
+$('#btn-save-photos').onclick = () => { if (importFile) saveToPhotos(importFile); };
 $('#btn-cancel').onclick = () => { cancelFlag = true; };
 $('#btn-analyze').onclick = async () => {
   if (analyzing || !importFile) return;
