@@ -679,7 +679,7 @@ $('#btn-compare-go').onclick = async () => {
 // ---------- 撮影 ----------
 // getUserMedia でカメラ映像を出し、MediaRecorder で録画する。撮った動画は取り込み画面へ渡すだけで、外部には送らない。
 // 始め方：構えて静止したら自動（骨格検出）／すぐ／タイマー。止め方：打球音を検出して2.5秒後（マイク）／秒数／手動。
-const R = { mirror: false, stream: null, recorder: null, chunks: [], state: 'idle', timer: 0, stopTimer: 0, raf: 0, wake: null, audio: null, t0: 0, fps: 0, fpsCb: 0, mic: null, impactAt: 0, poseLoop: 0, poseHist: [] };
+const R = { replay: null, mirror: false, stream: null, recorder: null, chunks: [], state: 'idle', timer: 0, stopTimer: 0, raf: 0, wake: null, audio: null, t0: 0, fps: 0, fpsCb: 0, mic: null, impactAt: 0, poseLoop: 0, poseHist: [] };
 const POST_IMPACT = 2.5, SOUND_MAX = 15, PRE_IMPACT = 3.0;
 $('#btn-record').onclick = openRecord;
 const recShown = () => $('#v-record').classList.contains('show');
@@ -687,7 +687,7 @@ const wantMic = () => segVal('rstop') === 'sound';
 async function openRecord() {
   leaveCurrent(); freeURLs(); show('v-record');
   leaveHook = closeRecord;
-  R.state = 'idle'; setSeg('rcam', Pref.get('recCam', 'user')); recUI();
+  R.state = 'idle'; setSeg('rcam', Pref.get('recCam', 'user')); setSeg('rrate', Pref.get('recRate', '1')); recUI();
   if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) { $('#rec-info').textContent = 'このブラウザではアプリ内撮影が使えません。標準カメラで撮って「＋ 動画」から取り込んでください。'; return; }
   await startCamera();
   requestWake();
@@ -733,6 +733,7 @@ function stopCamera() {
   R.fpsCb = 0;
 }
 function closeRecord() {
+  endReplay();
   clearInterval(R.timer); clearTimeout(R.stopTimer); cancelAnimationFrame(R.raf);
   if (R.recorder && R.recorder.state !== 'inactive') { R.recorder.onstop = null; R.recorder.stop(); }
   R.recorder = null; R.state = 'idle';
@@ -767,7 +768,7 @@ function measureFps() {
   R.fpsCb = v.requestVideoFrameCallback(cb);
 }
 function drawRecGuide(pose) {
-  const cv = $('#rec-canvas'); if (!recShown()) return;
+  const cv = $('#rec-canvas'); if (!recShown() || R.state === 'replay') return;
   const { c, W, H } = prepCanvas(cv); if (!W) return;
   const g = segVal('rguide');
   if (g === 'putt') {
@@ -824,7 +825,7 @@ $('[data-seg="rstop"]').addEventListener('click', () => {
 function recUI() {
   const busy = R.state !== 'idle';
   const b = $('#btn-rec-go'); b.classList.toggle('on', busy); b.setAttribute('aria-label', busy ? '止める' : '撮影開始');
-  $$('[data-seg^="r"] button').forEach(x => x.disabled = busy);
+  $$('[data-seg^="r"]:not([data-seg="rrate"]) button').forEach(x => x.disabled = busy);
   $('#btn-rec-flip').disabled = busy;
   $('#rec-badge').style.display = R.state === 'rec' ? 'block' : 'none';
   $('#rec-meter').hidden = !(R.state === 'rec' && R.mic);
@@ -995,19 +996,56 @@ function finishRecording() {
   const angle = segVal('rguide');
   // 打球音を拾えたときは、インパクトの3秒前から最後までを解析範囲の初期値にする
   const trimStart = R.impactAt ? Math.max(0, R.impactAt - PRE_IMPACT) : 0;
-  leaveHook = null; closeRecord();
-  if (angle === 'putt') openImport(file, { recorded: true, kind: 'putt', trimStart, impact: !!R.impactAt });
-  else openImport(file, { recorded: true, kind: 'swing', angle: angle === 'none' ? null : angle, trimStart, impact: !!R.impactAt });
+  const opt = angle === 'putt' ? { recorded: true, kind: 'putt', trimStart, impact: !!R.impactAt }
+    : { recorded: true, kind: 'swing', angle: angle === 'none' ? null : angle, trimStart, impact: !!R.impactAt };
   R.impactAt = 0;
+  startReplay(file, opt);
 }
+
+// ----- 録画直後のリプレイ -----
+// 撮った動画をその場で繰り返し再生する。カメラは止めずにおき、「撮り直す」ですぐ次を撮れるようにする。
+// リプレイは保存される動画そのもの（左右反転しない実際の向き）を映す。
+function startReplay(file, opt) {
+  stopPoseWatch(); stopMic();
+  R.replay = { file, opt, url: URL.createObjectURL(file) };
+  R.state = 'replay'; recUI();
+  $('#v-record').classList.add('replaying');
+  $('#rec-replay-bar').hidden = false; $('#rec-replay-tag').hidden = false;
+  const v = $('#rec-replay'); v.hidden = false;
+  v.playbackRate = +segVal('rrate');
+  const from = () => Math.min(opt.trimStart || 0, Math.max(0, (isFinite(v.duration) ? v.duration : 0) - 0.5));
+  v.onloadedmetadata = () => { v.currentTime = from(); v.playbackRate = +segVal('rrate'); v.play().catch(() => {}); };
+  // 最後まで行ったら、少し止めてから打球前（範囲の開始）に戻って繰り返す
+  v.onended = () => { if (R.state !== 'replay') return; setTimeout(() => { if (R.state !== 'replay') return; v.currentTime = from(); v.playbackRate = +segVal('rrate'); v.play().catch(() => {}); }, 700); };
+  v.src = R.replay.url;
+  $('#rec-info').textContent = opt.impact ? '撮った動画を打球の3秒前から再生しています。' : '撮った動画を再生しています。';
+}
+function endReplay() {
+  const v = $('#rec-replay'); v.onended = null; v.onloadedmetadata = null; v.pause(); v.removeAttribute('src'); v.load(); v.hidden = true;
+  if (R.replay) URL.revokeObjectURL(R.replay.url);
+  R.replay = null;
+  $('#v-record').classList.remove('replaying');
+  $('#rec-replay-bar').hidden = true; $('#rec-replay-tag').hidden = true;
+}
+$('[data-seg="rrate"]').addEventListener('click', () => { const v = $('#rec-replay'); v.playbackRate = +segVal('rrate'); Pref.set('recRate', segVal('rrate')); });
+$('#btn-rec-retake').onclick = () => {
+  endReplay(); R.state = 'idle'; recUI();
+  if (!R.stream) startCamera(); else { recInfo(); drawRecGuide(); }
+};
+$('#btn-rec-use').onclick = () => {
+  if (!R.replay) return;
+  const { file, opt } = R.replay;
+  leaveHook = null; closeRecord();
+  openImport(file, opt);
+};
 async function requestWake() {
   try { if (navigator.wakeLock && !R.wake) { R.wake = await navigator.wakeLock.request('screen'); R.wake.addEventListener('release', () => { R.wake = null; }); } } catch (e) { R.wake = null; }
 }
 function releaseWake() { try { R.wake?.release(); } catch (e) { /* 無視 */ } R.wake = null; }
 document.addEventListener('visibilitychange', () => {
   if (!recShown()) return;
-  if (document.hidden) { if (R.state === 'rec') stopRecording(); else if (R.state === 'count' || R.state === 'wait') cancelArm(); }
-  else { requestWake(); if (!R.stream && R.state === 'idle') startCamera(); }
+  if (document.hidden) { if (R.state === 'replay') $('#rec-replay').pause(); else if (R.state === 'rec') stopRecording(); else if (R.state === 'count' || R.state === 'wait') cancelArm(); }
+  else { requestWake(); if (R.state === 'replay') $('#rec-replay').play().catch(() => {}); else if (!R.stream && R.state === 'idle') startCamera(); }
 });
 
 // ---------- 取り込み ----------

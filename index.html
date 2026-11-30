@@ -46,6 +46,9 @@ header .back{padding:0 12px}
 .stage video.mirror{transform:scaleX(-1)}
 .rec-flip{position:absolute;left:8px;bottom:8px;width:44px;height:44px;border-radius:50%;border:0;background:rgba(0,0,0,.55);color:#fff;font-size:22px;line-height:44px;padding:0}
 .rec-flip:disabled{opacity:.35}
+#rec-replay{position:absolute;inset:0;background:#000}
+.rec-replay-tag{position:absolute;left:8px;top:8px;background:rgba(0,0,0,.6);border-radius:8px;padding:2px 10px;font-size:13px;font-weight:700;pointer-events:none}
+#v-record.replaying #rec-canvas,#v-record.replaying .rec-flip,#v-record.replaying #rec-live{display:none}
 .pair{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:4px}
 .pair .lbl{position:absolute;left:6px;top:6px;background:rgba(0,0,0,.55);border-radius:8px;padding:0 8px;font-size:13px;font-weight:700}
 .bar{display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:8px 12px}
@@ -140,10 +143,14 @@ th:first-child,td:first-child{text-align:left}
 <!-- 撮影 -->
 <section class="view" id="v-record">
   <header><button class="back" data-back>‹ 戻る</button><h1>撮影</h1></header>
-  <div class="stage" id="rec-stage"><video id="rec-video" playsinline muted autoplay></video><canvas id="rec-canvas"></canvas><div class="rec-count" id="rec-count"></div><div class="rec-badge" id="rec-badge"><i></i><span id="rec-elapsed">0.0秒</span><span class="rec-meter" id="rec-meter" hidden><b></b></span></div><button class="rec-flip" id="btn-rec-flip" aria-label="カメラの前後を切り替え">⇄</button></div>
+  <div class="stage" id="rec-stage"><video id="rec-video" playsinline muted autoplay></video><canvas id="rec-canvas"></canvas><video id="rec-replay" playsinline muted hidden></video><div class="rec-replay-tag" id="rec-replay-tag" hidden>リプレイ</div><div class="rec-count" id="rec-count"></div><div class="rec-badge" id="rec-badge"><i></i><span id="rec-elapsed">0.0秒</span><span class="rec-meter" id="rec-meter" hidden><b></b></span></div><button class="rec-flip" id="btn-rec-flip" aria-label="カメラの前後を切り替え">⇄</button></div>
   <div class="pad">
     <div class="mute" id="rec-info" style="text-align:center">カメラを準備しています…</div>
-    <div style="margin:12px 0"><button class="recbtn" id="btn-rec-go" aria-label="撮影開始"></button></div>
+    <div style="margin:12px 0" id="rec-live"><button class="recbtn" id="btn-rec-go" aria-label="撮影開始"></button></div>
+    <div id="rec-replay-bar" hidden style="margin:12px 0">
+      <div class="field"><label>リプレイの速さ</label><div class="seg s4" data-seg="rrate"><button data-v="1" class="on">等速</button><button data-v="0.5">1/2</button><button data-v="0.25">1/4</button><button data-v="0.125">1/8</button></div></div>
+      <div class="row"><button class="grow" id="btn-rec-retake">撮り直す</button><button class="primary grow" id="btn-rec-use">この動画を解析へ</button></div>
+    </div>
     <div class="field"><label>カメラ</label><div class="seg" data-seg="rcam"><button data-v="user" class="on">自撮り（画面側）</button><button data-v="environment">背面</button></div></div>
     <div class="field"><label>録画の始め方</label><div class="seg s4" data-seg="rstart"><button data-v="pose" class="on">構えたら</button><button data-v="0">すぐ</button><button data-v="5">5秒後</button><button data-v="10">10秒後</button></div></div>
     <div class="field"><label>録画の止め方</label><div class="seg s4" data-seg="rstop"><button data-v="sound" class="on">打球音</button><button data-v="5">5秒</button><button data-v="8">8秒</button><button data-v="0">手動</button></div></div>
