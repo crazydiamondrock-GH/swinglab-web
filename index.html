@@ -178,13 +178,15 @@ th:first-child,td:first-child{text-align:left}
     <div class="field"><label>解析する範囲（スイング部分だけに絞ると精度が上がります）</label>
       <div class="row"><span class="time" style="width:4.5em">開始</span><input type="range" id="trim-start" min="0" max="1" step="0.01" value="0" class="grow"><span class="time" id="trim-start-l">0.00秒</span></div>
       <div class="row"><span class="time" style="width:4.5em">終了</span><input type="range" id="trim-end" min="0" max="1" step="0.01" value="1" class="grow"><span class="time" id="trim-end-l">0.00秒</span></div>
+      <div class="swing-only" style="margin-top:6px"><button id="btn-imp-find" style="width:100%">スイング部分を自動で探す</button></div>
     </div>
+    <div class="field swing-only"><label>範囲の外側（いらない部分）</label><div class="seg" data-seg="impkeep"><button data-v="cut" class="on">削除して保存</button><button data-v="keep">残す</button></div></div>
     <div id="imp-putt" hidden>
       <div class="field"><label>最初のコマ（開始位置）でタップして指定</label><div class="imp-tap"><button id="imp-tap-ball">ボール</button><button id="imp-tap-head" class="on">パターのヘッド</button></div>
         <div class="mute" id="imp-tap-info"></div></div>
       <div class="field"><label>動画の速さ（スロー撮影なら合わせる。速さの計算に使います）</label><div class="seg s3" data-seg="pslow"><button data-v="1" class="on">等速</button><button data-v="4">120コマスロー</button><button data-v="8">240コマスロー</button></div></div>
     </div>
-    <div id="imp-saverow" style="display:none;margin:8px 0"><button id="btn-save-photos" style="width:100%">撮った動画を写真に保存（共有）</button></div>
+    <div id="imp-saverow" style="margin:8px 0"><button id="btn-save-photos" style="width:100%">動画を写真に保存（共有）</button></div>
     <div class="field"><label for="imp-title">タイトル</label><input type="text" id="imp-title"></div>
     <div class="field"><label>利き手</label><div class="seg" data-seg="hand"><button data-v="right" class="on">右打ち</button><button data-v="left">左打ち</button></div></div>
     <div class="field swing-only"><label>撮影方向</label><div class="seg" data-seg="angle"><button data-v="dtl" class="on">後方（飛球線後ろ）</button><button data-v="faceOn">正面</button></div></div>
@@ -275,6 +277,6 @@ th:first-child,td:first-child{text-align:left}
 <div class="toast" id="toast"></div>
 
 <!-- 更新のたびに v= を変えて、古い app.js がキャッシュから読まれないようにする -->
-<script type="module" src="app.js?v=20261130fix"></script>
+<script type="module" src="app.js?v=20261130cut"></script>
 </body>
 </html>
