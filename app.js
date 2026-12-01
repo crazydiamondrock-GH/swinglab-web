@@ -1233,7 +1233,10 @@ $('#file-input').addEventListener('change', e => {
 });
 function openImport(file, opt = {}) {
   freeURLs(); importFile = file; show('v-import');
-  const v = $('#import-video'); v.src = blobURL(file);
+  const v = $('#import-video'); impStop(); v.src = blobURL(file);
+  // iPhoneのSafariは preload を無視し、一度 play() するまでコマを読み込まない（＝プレビューが真っ黒のまま）ので、再生してすぐ止めて読み込ませる
+  v.play().then(() => { if (!IMPPLAY.on) v.pause(); }).catch(() => {});
+  leaveHook = impStop;
   IMPCUT.key = ''; IMPCUT.file = null; IMPCUT.busy = null; IMPCUT.scan++; impSaveLabel();
   $('#btn-imp-find').disabled = false; $('#btn-imp-find').textContent = 'スイング部分を自動で探す';
   setSeg('impkeep', Pref.get('impKeep', 'cut'));
@@ -1250,7 +1253,8 @@ function openImport(file, opt = {}) {
     if (!isFinite(v.duration)) { v.ondurationchange = () => { if (isFinite(v.duration)) { v.ondurationchange = null; v.currentTime = 0; v.onloadedmetadata(); } }; v.currentTime = 1e7; return; }
     const d = v.duration || 0; for (const id of ['#trim-start', '#trim-end']) { $(id).max = d.toFixed(2); }
     $('#trim-start').value = Math.min(opt.trimStart || 0, Math.max(0, d - 0.5)).toFixed(2); $('#trim-end').value = (opt.trimEnd && opt.trimEnd <= d ? opt.trimEnd : d).toFixed(2); trimLabels();
-    if (isPuttImport()) impToStart();
+    if (isPuttImport()) impToStart(); else impShowAt(+$('#trim-start').value);
+    impPlayUI();
     if (opt.impact) toast('打球音の位置から、解析する範囲を自動で設定しました。', 3500);
     impSaveLabel();
     if (d > 15) toast('長い動画です。スイング部分だけに範囲を絞ると速く正確になります。', 4000);
@@ -1261,7 +1265,43 @@ function trimLabels() {
   if (e - s < 0.5) { if (document.activeElement === $('#trim-start')) s = Math.max(0, e - 0.5); else e = Math.min(+$('#trim-end').max, s + 0.5); $('#trim-start').value = s; $('#trim-end').value = e; }
   $('#trim-start-l').textContent = F.sec(s); $('#trim-end-l').textContent = F.sec(e);
 }
-for (const id of ['#trim-start', '#trim-end']) $(id).addEventListener('input', e => { trimLabels(); const v = $('#import-video'); v.currentTime = +e.target.value; drawImpTaps(); });
+for (const id of ['#trim-start', '#trim-end']) $(id).addEventListener('input', e => { impStop(); trimLabels(); const v = $('#import-video'); v.currentTime = +e.target.value; drawImpTaps(); impPlayUI(); });
+// ----- 取り込み画面のプレビュー：範囲内をくり返し再生して確認する -----
+const IMPPLAY = { on: false, raf: 0 };
+function impShowAt(t) {
+  const v = $('#import-video');
+  waitMeta(v).then(() => { if (!IMPPLAY.on) v.currentTime = t; }).catch(() => {});
+}
+function impPlayUI() {
+  const v = $('#import-video'), d = +$('#trim-end').max || 1, t = v.currentTime || 0;
+  $('#btn-imp-play').textContent = IMPPLAY.on ? '❚❚ 止める' : '▶ 範囲を再生';
+  const sk = $('#imp-seek'); sk.max = d.toFixed(2); if (document.activeElement !== sk) sk.value = t.toFixed(2);
+  $('#imp-cur').textContent = F.sec(t);
+}
+function impTick() {
+  IMPPLAY.raf = 0; if (!IMPPLAY.on) return;
+  const v = $('#import-video'), s = +$('#trim-start').value, e = +$('#trim-end').value;
+  if (v.currentTime >= e - 0.02 || v.ended || v.currentTime < s - 0.1) { v.currentTime = s; if (v.paused) v.play().catch(() => {}); }
+  impPlayUI(); IMPPLAY.raf = requestAnimationFrame(impTick);
+}
+function impPlay() {
+  if (!importFile || analyzing) return;
+  const v = $('#import-video'), s = +$('#trim-start').value, e = +$('#trim-end').value;
+  if (v.currentTime < s - 0.05 || v.currentTime >= e - 0.05) v.currentTime = s;
+  IMPPLAY.on = true; drawImpTaps();
+  v.play().catch(err => { console.warn(err); impStop(); toast('再生できませんでした', 3000); });
+  cancelAnimationFrame(IMPPLAY.raf); IMPPLAY.raf = requestAnimationFrame(impTick); impPlayUI();
+}
+function impStop() {
+  const was = IMPPLAY.on; IMPPLAY.on = false; cancelAnimationFrame(IMPPLAY.raf); IMPPLAY.raf = 0;
+  const v = $('#import-video'); if (!v.paused) v.pause();
+  impPlayUI();
+  // パターは開始のコマでボールとヘッドを指定するので、止めたら開始のコマに戻す
+  if (was && isPuttImport()) impToStart();
+}
+$('#btn-imp-play').onclick = () => { if (IMPPLAY.on) impStop(); else impPlay(); };
+$('#imp-seek').addEventListener('input', e => { if (IMPPLAY.on) impStop(); $('#import-video').currentTime = +e.target.value; $('#imp-cur').textContent = F.sec(+e.target.value); drawImpTaps(); });
+$('#import-video').addEventListener('seeked', () => { if (!IMPPLAY.on) impPlayUI(); });
 // パター：開始位置を動かしたら指定し直し、終了位置を動かしたあとは開始のコマに戻す（ボールとヘッドは開始のコマで指定するため）
 $('#trim-start').addEventListener('change', () => { if (!isPuttImport()) return; IMP.ballTap = null; IMP.headTap = null; IMP.mode = 'head'; impToStart(); });
 $('#trim-end').addEventListener('change', () => { if (isPuttImport()) impToStart(); });
@@ -1318,7 +1358,7 @@ $('#btn-save-photos').onclick = async () => {
 };
 $('#btn-imp-find').onclick = async () => {
   if (!importFile || analyzing) return;
-  const b = $('#btn-imp-find'); b.disabled = true;
+  const b = $('#btn-imp-find'); b.disabled = true; impStop();
   const my = ++IMPCUT.scan, url = URL.createObjectURL(importFile), v = $('#import-video');
   const found = await findSwingRange(url, isFinite(v.duration) ? v.duration : 0, x => { b.textContent = `スイング部分を探しています… ${Math.round(x * 100)}%`; }, () => IMPCUT.scan !== my);
   URL.revokeObjectURL(url);
@@ -1326,14 +1366,16 @@ $('#btn-imp-find').onclick = async () => {
   b.disabled = false; b.textContent = 'スイング部分を自動で探す';
   if (!found) { toast('スイングを見つけられませんでした。範囲を手で合わせてください。', 4000); return; }
   $('#trim-start').value = found[0].toFixed(2); $('#trim-end').value = found[1].toFixed(2); trimLabels();
-  v.currentTime = found[0]; impSaveLabel();
-  toast('スイング部分に範囲を合わせました。', 3000);
+  impSaveLabel();
+  impStop(); v.currentTime = found[0]; impPlay(); // 見つけた範囲をすぐくり返し再生して確認できるようにする
+  toast('スイング部分に範囲を合わせました。再生して確認してください。', 3000);
 };
 $('[data-seg="impkeep"]').addEventListener('click', () => Pref.set('impKeep', segVal('impkeep')));
 for (const id of ['#trim-start', '#trim-end']) $(id).addEventListener('change', impSaveLabel);
 $('#btn-cancel').onclick = () => { cancelFlag = true; };
 $('#btn-analyze').onclick = async () => {
   if (analyzing || !importFile) return;
+  impStop();
   if (isPuttImport()) { analyzePuttImport(); return; }
   const v = $('#import-video');
   analyzing = true; cancelFlag = false;
