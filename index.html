@@ -173,6 +173,8 @@ th:first-child,td:first-child{text-align:left}
 <section class="view" id="v-import">
   <header><button class="back" data-back>‹ 戻る</button><h1>取り込み</h1></header>
   <div class="stage" id="import-stage"><video id="import-video" playsinline muted preload="auto"></video><canvas id="import-canvas"></canvas></div>
+  <div class="pad imp-play" style="padding-bottom:0"><div class="row" style="flex-wrap:nowrap"><button id="btn-imp-play" style="min-width:8.5em">▶ 範囲を再生</button><input type="range" id="imp-seek" min="0" max="1" step="0.01" value="0" class="grow"><span class="time" id="imp-cur">0.00秒</span></div>
+    <div class="mute" id="imp-play-info">開始〜終了の範囲をくり返し再生します。</div></div>
   <div class="pad">
     <div class="field"><label>種類</label><div class="seg" data-seg="kind"><button data-v="swing" class="on">スイング</button><button data-v="putt">パター（真上から）</button></div></div>
     <div class="field"><label>解析する範囲（スイング部分だけに絞ると精度が上がります）</label>
