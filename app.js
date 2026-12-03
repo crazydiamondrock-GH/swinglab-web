@@ -678,8 +678,9 @@ $('#btn-compare-go').onclick = async () => {
 
 // ---------- 撮影 ----------
 // getUserMedia でカメラ映像を出し、MediaRecorder で録画する。撮った動画は取り込み画面へ渡すだけで、外部には送らない。
-// 始め方：構えて静止したら自動（骨格検出）／すぐ／タイマー。止め方：打球音を検出して2.5秒後（マイク）／秒数／手動。
-const R = { replay: null, mirror: false, stream: null, recorder: null, chunks: [], state: 'idle', timer: 0, stopTimer: 0, raf: 0, wake: null, audio: null, t0: 0, fps: 0, fpsCb: 0, mic: null, impactAt: 0, poseLoop: 0, poseHist: [] };
+// 始め方：構えて静止したら自動（骨格検出）／すぐ／タイマー。
+// 止め方：自動（骨格でスイングの終わりを検出、または打球音を検出して2.5秒後、どちらも取れなければ上限秒数）／秒数／手動。
+const R = { replay: null, mirror: false, stream: null, recorder: null, chunks: [], state: 'idle', timer: 0, stopTimer: 0, raf: 0, wake: null, audio: null, t0: 0, fps: 0, fpsCb: 0, mic: null, impactAt: 0, poseLoop: 0, poseHist: [], limit: 0, stopping: 0, swingLoop: 0, sw: null };
 const POST_IMPACT = 2.5, SOUND_MAX = 15, PRE_IMPACT = 3.0;
 $('#btn-record').onclick = openRecord;
 const recShown = () => $('#v-record').classList.contains('show');
@@ -735,8 +736,9 @@ function stopCamera() {
 function closeRecord() {
   endReplay();
   clearInterval(R.timer); clearTimeout(R.stopTimer); cancelAnimationFrame(R.raf);
-  if (R.recorder && R.recorder.state !== 'inactive') { R.recorder.onstop = null; R.recorder.stop(); }
-  R.recorder = null; R.state = 'idle';
+  stopSwingWatch();
+  if (R.recorder && R.recorder.state !== 'inactive') { R.recorder.onstop = null; R.recorder.onerror = null; R.recorder.stop(); }
+  R.recorder = null; R.state = 'idle'; R.stopping = 0; R.limit = 0;
   stopCamera(); releaseWake();
 }
 function recLayout() {
@@ -921,13 +923,16 @@ function startMic() {
   try {
     const src = R.audio.createMediaStreamSource(new MediaStream(tr));
     const an = R.audio.createAnalyser(); an.fftSize = 1024; src.connect(an);
-    R.mic = { src, an, buf: new Float32Array(an.fftSize), floor: 0.01, int: 0 };
+    // Safari では出力先につながっていないノードに音が流れず、ずっと無音になることがあるので、音量0で出力先へつなぐ
+    const mute = R.audio.createGain(); mute.gain.value = 0; an.connect(mute); mute.connect(R.audio.destination);
+    if (R.audio.state !== 'running') R.audio.resume().catch(() => {});
+    R.mic = { src, an, mute, buf: new Float32Array(an.fftSize), floor: 0.01, int: 0 };
     return true;
   } catch (e) { console.warn('mic', e); R.mic = null; return false; }
 }
 function stopMic() {
   if (!R.mic) return; clearInterval(R.mic.int);
-  try { R.mic.src.disconnect(); } catch (e) { /* 無視 */ }
+  try { R.mic.src.disconnect(); R.mic.an.disconnect(); R.mic.mute.disconnect(); } catch (e) { /* 無視 */ }
   R.mic = null;
 }
 function watchImpact() {
@@ -945,12 +950,64 @@ function watchImpact() {
     if (el > 1.2 && peak >= th && peak >= m.floor * 8) {
       R.impactAt = el; beep(1320, 80);
       $('#rec-info').textContent = `打球音を検出しました（${F.sec(el)}）。まもなく止まります。`;
-      clearTimeout(R.stopTimer); R.stopTimer = setTimeout(stopRecording, POST_IMPACT * 1000);
+      stopAt(el + POST_IMPACT);
       return;
     }
     m.floor = m.floor * 0.97 + rms * 0.03;
   }, 20);
 }
+
+// ----- スイングの終わりを骨格で検出して自動停止 -----
+// 録画中もプレビューに骨格検出（軽量モデル・約10回/秒）をかけ、両手の高さを見る。
+// 手が低い（アドレス）→ 肩より上（トップ）→ 低い（インパクト）→ 肩より上（フィニッシュ）と動いたら、少し待って止める。
+// インパクトの瞬間は速くて手首を見失いやすいので、トップを見てから一定時間たっても止める。打球音が無い素振りでも止まる。
+const SW_POST_FINISH = 1.5, SW_MAX_AFTER_TOP = 4.0, SW_INTERVAL = 100;
+function swingStep(sw, p, t) {
+  // p: 骨格（convertPose の結果）、t: 録画開始からの秒数。戻り値は止める時刻（秒）か 0
+  const get = k => p && p[JI[k]] ? p[JI[k]] : null;
+  const neck = get('neck'), root = get('root'), lw = get('leftWrist'), rw = get('rightWrist');
+  if (!neck || !root || (!lw && !rw)) return 0;
+  const torso = root[1] - neck[1]; if (torso < 0.05) return 0;
+  const hy = lw && rw ? (lw[1] + rw[1]) / 2 : (lw || rw)[1];
+  const lv = (hy - neck[1]) / torso; // 0 = 肩の高さ、1 = 腰の高さ（下ほど大きい）
+  const hi = lv < 0.15, low = lv > 0.55;
+  sw.hiRun = hi ? sw.hiRun + 1 : 0;
+  if (sw.st === 'wait' && low) sw.st = 'addr';
+  else if (sw.st === 'addr' && sw.hiRun >= 2) { sw.st = 'top'; sw.top = t; }
+  else if (sw.st === 'top' && low) { sw.st = 'down'; sw.impact = t; }
+  else if (sw.st === 'down' && sw.hiRun >= 2) { sw.st = 'fin'; return t + SW_POST_FINISH; }
+  if (sw.st === 'top' || sw.st === 'down') return sw.top + SW_MAX_AFTER_TOP;
+  return 0;
+}
+async function startSwingWatch() {
+  stopSwingWatch();
+  const sw = R.sw = { st: 'wait', hiRun: 0, top: 0, impact: 0 };
+  let lm;
+  try { lm = await getModel('lite'); } catch (e) { console.warn('swing watch', e); return; }
+  if (R.sw !== sw || R.state !== 'rec') return;
+  const v = $('#rec-video'); let last = 0;
+  const loop = now => {
+    if (R.sw !== sw || R.state !== 'rec' || R.stopping) return;
+    R.swingLoop = requestAnimationFrame(loop);
+    if (now - last < SW_INTERVAL || v.readyState < 2) return;
+    last = now;
+    let p = null;
+    try { p = convertPose(lm.detectForVideo(v, mpTs).landmarks); } catch (e) { p = null; }
+    mpTs += SW_INTERVAL;
+    const t = (now - R.t0) / 1000, prev = sw.st;
+    const at = swingStep(sw, p, t);
+    if (at) stopAt(at);
+    if (sw.st !== prev && sw.st === 'fin' && !R.impactAt) $('#rec-info').textContent = 'スイングの終わりを検出しました。まもなく止まります。';
+  };
+  R.swingLoop = requestAnimationFrame(loop);
+}
+function stopSwingWatch() {
+  cancelAnimationFrame(R.swingLoop); R.swingLoop = 0;
+  // 打球音が取れなかったときは、骨格で見たインパクトの時刻を解析範囲の目安に使う
+  if (R.sw && R.sw.impact && !R.impactAt && R.state === 'rec') R.impactAt = R.sw.impact;
+  R.sw = null;
+}
+window.__swingStep = swingStep; // 動作確認用
 
 function pickMime() {
   for (const m of ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm']) if (MediaRecorder.isTypeSupported?.(m)) return m;
@@ -962,33 +1019,69 @@ function startRecording() {
     // 音声は録らない（解析には不要で、ファイルも小さくなる）
     R.recorder = new MediaRecorder(new MediaStream(R.stream.getVideoTracks()), { ...(mime ? { mimeType: mime } : {}), videoBitsPerSecond: 16e6 });
   } catch (e) { console.error(e); toast('録画を開始できませんでした', 4000); R.state = 'idle'; recUI(); return; }
-  R.chunks = []; R.impactAt = 0;
-  R.recorder.ondataavailable = e => { if (e.data && e.data.size) R.chunks.push(e.data); };
-  R.recorder.onstop = finishRecording;
-  R.recorder.start(1000);
+  R.chunks = []; R.impactAt = 0; R.stopping = 0; R.limit = 0;
+  const rec = R.recorder;
+  rec.ondataavailable = e => { if (e.data && e.data.size) R.chunks.push(e.data); };
+  rec.onstop = () => { if (R.recorder === rec) finishRecording(); };
+  // 録画が途中で止まったとき（エラー）も、撮れた分で必ず終わらせる
+  rec.onerror = e => { console.warn('recorder error', e.error || e); if (R.recorder === rec) stopRecording(); };
+  rec.start(1000);
   R.state = 'rec'; R.t0 = performance.now(); beep(1320, 300);
   drawRecGuide();
   const stop = segVal('rstop');
+  if (R.audio && R.audio.state !== 'running') R.audio.resume().catch(() => {});
   const sound = stop === 'sound' && startMic();
   recUI();
-  if (sound) { watchImpact(); R.stopTimer = setTimeout(stopRecording, SOUND_MAX * 1000); $('#rec-info').textContent = '録画中。打球音で自動で止まります。'; }
-  else {
-    if (stop === 'sound') toast('マイクが使えないため、15秒で止めます。', 3500);
-    const len = stop === 'sound' ? SOUND_MAX : +stop;
-    if (len) R.stopTimer = setTimeout(stopRecording, len * 1000);
+  if (stop === 'sound') {
+    // 自動：骨格でスイングの終わりを見る＋打球音。どちらも取れなくても上限で必ず止める
+    if (sound) watchImpact();
+    if (segVal('rguide') !== 'putt') startSwingWatch();
+    stopAt(SOUND_MAX);
+    $('#rec-info').textContent = segVal('rguide') === 'putt'
+      ? (sound ? '録画中。打球音で自動で止まります。' : '録画中。マイクが使えないため、15秒で止まります。')
+      : `録画中。スイングが終わると自動で止まります${sound ? '（打球音でも止まります）' : ''}。`;
+  } else {
+    const len = +stop;
+    if (len) stopAt(len);
     $('#rec-info').textContent = '録画中。ボタンを押すと止まります。';
   }
-  const tick = () => { if (R.state !== 'rec') return; $('#rec-elapsed').textContent = F.sec((performance.now() - R.t0) / 1000); R.raf = requestAnimationFrame(tick); };
+  // タイマーが遅れたり止められたりしても、画面の更新のたびに経過時間を見て止める（二重の安全策）
+  const tick = () => {
+    if (R.state !== 'rec') return;
+    const el = (performance.now() - R.t0) / 1000;
+    $('#rec-elapsed').textContent = F.sec(el) + (R.limit && !R.stopping ? `（あと${Math.max(0, Math.ceil(R.limit - el))}秒）` : '');
+    if (R.limit && el >= R.limit && !R.stopping) { stopRecording(); return; }
+    R.raf = requestAnimationFrame(tick);
+  };
   tick();
 }
+// 録画開始から sec 秒の時点で止める（今より遅い予定は上書きしない）
+function stopAt(sec) {
+  if (R.state !== 'rec' || R.stopping) return;
+  if (R.limit && sec >= R.limit) return;
+  R.limit = sec;
+  clearTimeout(R.stopTimer);
+  R.stopTimer = setTimeout(stopRecording, Math.max(0, sec * 1000 - (performance.now() - R.t0)));
+}
 function stopRecording() {
-  clearTimeout(R.stopTimer); cancelAnimationFrame(R.raf);
+  if (R.state !== 'rec' || R.stopping) return;
+  R.stopping = performance.now();
+  clearTimeout(R.stopTimer); cancelAnimationFrame(R.raf); stopSwingWatch();
   if (R.mic) clearInterval(R.mic.int);
-  if (R.recorder && R.recorder.state !== 'inactive') { R.recorder.stop(); beep(660, 200); }
+  const rec = R.recorder;
+  $('#rec-info').textContent = '録画を止めています…';
+  beep(660, 200);
+  if (rec && rec.state !== 'inactive') {
+    try { rec.stop(); } catch (e) { console.warn(e); }
+    // 端末によって停止の通知が来ないことがあるので、少し待っても来なければ撮れた分で進める
+    setTimeout(() => { if (R.recorder === rec && R.state === 'rec') { console.warn('recorder onstop timeout'); finishRecording(); } }, 2500);
+  } else finishRecording();
 }
 function finishRecording() {
+  if (R.state !== 'rec') return;
+  stopSwingWatch(); clearTimeout(R.stopTimer); cancelAnimationFrame(R.raf);
   const type = (R.recorder && R.recorder.mimeType) || R.chunks[0]?.type || 'video/mp4';
-  const blob = new Blob(R.chunks, { type }); R.chunks = []; R.recorder = null; R.state = 'idle';
+  const blob = new Blob(R.chunks, { type }); R.chunks = []; R.recorder = null; R.state = 'idle'; R.stopping = 0; R.limit = 0;
   if (!blob.size) { recUI(); toast('録画できませんでした', 4000); return; }
   const d = new Date(), pad = x => String(x).padStart(2, '0');
   const ext = type.includes('mp4') ? 'mp4' : 'webm';
@@ -1032,6 +1125,8 @@ function startReplay(file, opt) {
   v.ontimeupdate = () => { if (R.replay && R.replay.range && v.currentTime >= R.replay.range[1] - 0.02 && !v.paused) loopReplay(); };
   v.onended = loopReplay;
   v.src = r.url;
+  // iOS は src を入れただけでは読み込みを始めないことがあるので、明示的に読み込んで再生する（消音なので自動再生できる）
+  v.load(); v.play().catch(() => {});
   $('#rec-info').textContent = '撮った動画を再生しています。';
 }
 function loopReplay() {
@@ -1255,7 +1350,7 @@ function openImport(file, opt = {}) {
     $('#trim-start').value = Math.min(opt.trimStart || 0, Math.max(0, d - 0.5)).toFixed(2); $('#trim-end').value = (opt.trimEnd && opt.trimEnd <= d ? opt.trimEnd : d).toFixed(2); trimLabels();
     if (isPuttImport()) impToStart(); else impShowAt(+$('#trim-start').value);
     impPlayUI();
-    if (opt.impact) toast('打球音の位置から、解析する範囲を自動で設定しました。', 3500);
+    if (opt.impact) toast('インパクトの位置から、解析する範囲を自動で設定しました。', 3500);
     impSaveLabel();
     if (d > 15) toast('長い動画です。スイング部分だけに範囲を絞ると速く正確になります。', 4000);
   };
