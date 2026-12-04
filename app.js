@@ -347,11 +347,20 @@ const CLUBS = {
   driver: { label: 'ドライバー', lever: 5.0, yd: 5.5 },
   fw: { label: 'フェアウェイウッド', lever: 4.8, yd: 5.0 },
   ut: { label: 'ユーティリティ', lever: 4.6, yd: 4.6 },
+  i4: { label: '4番アイアン', lever: 4.55, yd: 4.65 },
   i5: { label: '5番アイアン', lever: 4.5, yd: 4.5 },
+  i6: { label: '6番アイアン', lever: 4.45, yd: 4.35 },
   i7: { label: '7番アイアン', lever: 4.4, yd: 4.2 },
+  i8: { label: '8番アイアン', lever: 4.35, yd: 4.05 },
   i9: { label: '9番アイアン', lever: 4.3, yd: 3.9 },
   pw: { label: 'ピッチングウェッジ', lever: 4.2, yd: 3.6 },
+  aw: { label: 'アプローチウェッジ', lever: 4.1, yd: 3.3 },
+  sw: { label: 'サンドウェッジ', lever: 4.0, yd: 3.0 },
 };
+// 一覧・比較で使う短い表記。クラブが保存されていない（この機能より前に取り込んだ）動画は「未設定」
+const CLUB_SHORT = { driver: '1W', fw: 'FW', ut: 'UT', i4: '4I', i5: '5I', i6: '6I', i7: '7I', i8: '8I', i9: '9I', pw: 'PW', aw: 'AW', sw: 'SW' };
+const clubLabel = rec => CLUBS[rec.club] ? CLUBS[rec.club].label : 'クラブ未設定';
+const clubOptions = sel => Object.entries(CLUBS).map(([v, c]) => `<option value="${v}" ${v === sel ? 'selected' : ''}>${esc(c.label)}（${CLUB_SHORT[v]}）</option>`).join('');
 const Pref = {
   get(k, d) { try { const v = localStorage.getItem('swinglab.' + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
   set(k, v) { try { localStorage.setItem('swinglab.' + k, JSON.stringify(v)); } catch (e) { /* 保存できなくても動作は続ける */ } },
@@ -639,15 +648,24 @@ const segVal = name => $(`[data-seg="${name}"] button.on`).dataset.v;
 const setSeg = (name, v) => $$(`[data-seg="${name}"] button`).forEach(x => x.classList.toggle('on', x.dataset.v === String(v)));
 
 // ---------- 一覧 ----------
-let compareMode = false, picked = [];
+let compareMode = false, picked = [], clubFilter = 'all';
 async function goHome() {
   freeURLs(); show('v-home');
-  const list = (await Store.all()).filter(r => !compareMode || r.kind !== 'putt').sort((a, b) => b.createdAt - a.createdAt);
+  const all = (await Store.all()).filter(r => !compareMode || r.kind !== 'putt').sort((a, b) => b.createdAt - a.createdAt);
+  // 比較モードでは、クラブで絞り込めるようにする（ドライバーはドライバー同士で比べたいので）
+  const keyOf = r => CLUBS[r.club] ? r.club : 'none';
+  const present = [...Object.keys(CLUBS), 'none'].filter(k => all.some(r => keyOf(r) === k));
+  if (clubFilter !== 'all' && !present.includes(clubFilter)) clubFilter = 'all';
+  const cf = $('#club-filter');
+  cf.style.display = compareMode && present.length > 1 ? 'flex' : 'none';
+  cf.innerHTML = [['all', 'すべて'], ...present.map(k => [k, k === 'none' ? '未設定' : CLUBS[k].label])]
+    .map(([k, t]) => `<button data-cf="${k}" class="${k === clubFilter ? 'on' : ''}">${esc(t)}${k === 'all' ? '' : `（${all.filter(r => keyOf(r) === k).length}）`}</button>`).join('');
+  const list = compareMode && clubFilter !== 'all' ? all.filter(r => keyOf(r) === clubFilter || picked.includes(r.id)) : all;
   const el = $('#swing-list');
   if (!list.length) {
     el.innerHTML = `<div class="empty"><svg viewBox="0 0 140 140" aria-hidden="true"><ellipse cx="70" cy="122" rx="46" ry="8" fill="#1d3124"/><line x1="70" y1="120" x2="70" y2="28" stroke="#eef3ea" stroke-width="3"/><path d="M70 28 L108 40 L70 54 Z" fill="#f5d33c"/><circle cx="38" cy="116" r="6" fill="#eef3ea"/></svg><b>まだスイングがありません</b><p class="mute">右上の「● 撮影」で撮るか、「＋ 動画」から写真に保存したスイング動画を選んでください。</p></div>`;
   } else {
-    el.innerHTML = list.map(r => `<div class="card" data-id="${esc(r.id)}">${compareMode ? `<input type="checkbox" ${picked.includes(r.id) ? 'checked' : ''} aria-label="比較に選ぶ">` : ''}${r.thumb ? `<img src="${esc(r.thumb)}" alt="" style="width:56px;height:56px;object-fit:cover;border-radius:10px">` : ''}<div class="grow"><div class="t">${r.kind === 'putt' ? '<span class="kind putt">パター</span>' : ''}${esc(r.title)}</div><div class="mute">${esc(new Date(r.createdAt).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }))} · ${r.hand === 'right' ? '右打ち' : '左打ち'} · ${r.kind === 'putt' ? esc(puttLine(r)) : `${r.angle === 'dtl' ? '後方' : '正面'}${tempo(r) ? ` · テンポ ${tempo(r).ratio.toFixed(1)}:1` : ''}`}</div></div>${compareMode ? '' : `<button class="del" data-del="${esc(r.id)}" aria-label="削除">削除</button>`}</div>`).join('');
+    el.innerHTML = list.map(r => `<div class="card" data-id="${esc(r.id)}">${compareMode ? `<input type="checkbox" ${picked.includes(r.id) ? 'checked' : ''} aria-label="比較に選ぶ">` : ''}${r.thumb ? `<img src="${esc(r.thumb)}" alt="" style="width:56px;height:56px;object-fit:cover;border-radius:10px">` : ''}<div class="grow"><div class="t">${r.kind === 'putt' ? '<span class="kind putt">パター</span>' : `<span class="clubtag">${esc(clubLabel(r))}</span>`}${esc(r.title)}</div><div class="mute">${esc(new Date(r.createdAt).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }))} · ${r.hand === 'right' ? '右打ち' : '左打ち'} · ${r.kind === 'putt' ? esc(puttLine(r)) : `${r.angle === 'dtl' ? '後方' : '正面'}${tempo(r) ? ` · テンポ ${tempo(r).ratio.toFixed(1)}:1` : ''}`}</div></div>${compareMode ? '' : `<button class="del" data-del="${esc(r.id)}" aria-label="削除">削除</button>`}</div>`).join('');
   }
   $('#compare-hint').style.display = compareMode ? 'block' : 'none';
   $('#btn-compare-mode').classList.toggle('on', compareMode);
@@ -670,7 +688,8 @@ $('#swing-list').addEventListener('click', async e => {
   }
   const rec = (await Store.all()).find(r => r.id === id); if (rec) (rec.kind === 'putt' ? openPutt(rec) : openAnalysis(rec));
 });
-$('#btn-compare-mode').onclick = () => { compareMode = !compareMode; picked = []; goHome(); };
+$('#btn-compare-mode').onclick = () => { compareMode = !compareMode; picked = []; clubFilter = 'all'; goHome(); };
+$('#club-filter').addEventListener('click', e => { const b = e.target.closest('[data-cf]'); if (b) { clubFilter = b.dataset.cf; goHome(); } });
 $('#btn-compare-go').onclick = async () => {
   const all = await Store.all(); const a = all.find(r => r.id === picked[0]), b = all.find(r => r.id === picked[1]);
   if (a && b) { compareMode = false; picked = []; openCompare(a, b); }
@@ -1341,6 +1360,8 @@ function openImport(file, opt = {}) {
   if (opt.redo) { setSeg('pslow', opt.redo.slow || 1); setSeg('hand', opt.redo.hand); }
   applyKind();
   if (opt.title) $('#imp-title').value = opt.title;
+  // クラブは前回選んだものを初期値にする（同じクラブで続けて撮ることが多いので）
+  $('#imp-club').innerHTML = clubOptions(CLUBS[opt.club] ? opt.club : Pref.get('club', 'driver'));
   $('#imp-progress').style.display = 'none'; $('#btn-analyze').disabled = false;
   v.onloadedmetadata = () => {
     fitStage($('#import-stage'), v.videoWidth || 9, v.videoHeight || 16, 42);
@@ -1500,7 +1521,7 @@ $('#btn-analyze').onclick = async () => {
     prog(1, '局面を検出しています…');
     fixSwaps(an.frames);
     const phases = detectPhases(an.frames, an.w, an.h);
-    const rec = { id: newId(), createdAt: Date.now(), kind: 'swing', title: $('#imp-title').value.trim() || 'スイング', hand: segVal('hand'), angle: segVal('angle'), ...an, phases, autoPhases: { ...phases }, shapes: [], thumb: null, lrFixed: 1 };
+    const rec = { id: newId(), createdAt: Date.now(), kind: 'swing', title: $('#imp-title').value.trim() || 'スイング', hand: segVal('hand'), angle: segVal('angle'), club: $('#imp-club').value, ...an, phases, autoPhases: { ...phases }, shapes: [], thumb: null, lrFixed: 1 };
     const ti = phases.top ?? phases.address ?? 0;
     await seek(v, rec.frames[ti].t);
     try { const c = document.createElement('canvas'); const s = 120 / Math.max(an.w, an.h); c.width = Math.round(an.w * s); c.height = Math.round(an.h * s); c.getContext('2d').drawImage(v, 0, 0, c.width, c.height); rec.thumb = c.toDataURL('image/jpeg', 0.7); } catch (e) { rec.thumb = null; }
@@ -1615,7 +1636,7 @@ function hsHTML(rec) {
       + (r.realFps < 100 ? `<p class="mute" style="margin:4px 0">${Math.round(r.realFps)}コマ/秒の動画はインパクト付近の手がぶれやすく、低めに出ることがあります。スロー撮影（240コマ）だと安定します。</p>` : '');
   return `<h3 style="margin-top:4px">ヘッドスピード・飛距離（目安）</h3>` + body
     + `<div class="hs-set"><label>身長<span class="row"><input type="number" id="hs-height" inputmode="numeric" min="120" max="220" step="1" value="${esc(Pref.get('heightCm', 170))}">cm</span></label>`
-    + `<label>クラブ<select id="hs-club">${Object.entries(CLUBS).map(([v, c]) => `<option value="${v}" ${v === club ? 'selected' : ''}>${esc(c.label)}</option>`).join('')}</select></label>`
+    + `<label>クラブ<select id="hs-club">${CLUBS[rec.club] ? '' : '<option value="" selected>未設定（ドライバーとして計算）</option>'}${clubOptions(CLUBS[rec.club] ? club : '')}</select></label>`
     + `<label>動画の速さ<select id="hs-slow"><option value="" ${auto ? 'selected' : ''}>自動（${esc(SLOW_LABEL[slowGuess(rec)])}）</option>${SLOWS.map(s => `<option value="${s}" ${!auto && s === k ? 'selected' : ''}>${esc(SLOW_LABEL[s])}</option>`).join('')}</select></label></div>`
     + (r.err ? '' : `<div class="row" style="margin:6px 0"><button id="hs-cal" class="grow">実測値で補正${r.cal !== 1 ? `（いま×${r.cal.toFixed(2)}）` : ''}</button>${r.cal !== 1 ? '<button id="hs-cal-reset">補正を消す</button>' : ''}</div>`)
     + `<p class="mute" style="margin:4px 0 8px">手首の速さと身長から計算した大まかな目安です（±20%程度の幅があります）。練習場の測定器などで測った値があれば「実測値で補正」で合わせられます（${rec.angle === 'dtl' ? '後方' : '正面'}撮影ごとに保存）。</p>`;
@@ -1623,7 +1644,7 @@ function hsHTML(rec) {
 $('#an-metrics').addEventListener('change', async e => {
   const rec = A.rec; if (!rec) return;
   if (e.target.id === 'hs-height') { const v = +e.target.value; if (v >= 120 && v <= 220) Pref.set('heightCm', v); else toast('身長は120〜220cmで入力してください'); renderMetrics(); }
-  else if (e.target.id === 'hs-club') { rec.club = e.target.value; await Store.put(rec); renderMetrics(); }
+  else if (e.target.id === 'hs-club') { if (!CLUBS[e.target.value]) return; rec.club = e.target.value; await Store.put(rec); renderMetrics(); }
   else if (e.target.id === 'hs-slow') { rec.slow = e.target.value ? +e.target.value : null; await Store.put(rec); renderMetrics(); }
 });
 $('#an-metrics').addEventListener('click', e => {
@@ -1713,6 +1734,7 @@ function applyKind() {
   const v = $('#import-video'); if (putt && v.readyState >= 1) impToStart(); else drawImpTaps();
   impSaveLabel();
 }
+$('#imp-club').addEventListener('change', e => Pref.set('club', e.target.value));
 $('[data-seg="kind"]').addEventListener('click', () => { Pref.set('kind', segVal('kind')); applyKind(); });
 // 解析用の小さめの画像に動画のコマを描く
 function procCanvas(v) {
@@ -2082,6 +2104,8 @@ async function openCompare(a, b) {
   va.src = blobURL(ba); vb.src = blobURL(bb);
   fitStage($('#cmp-stage-a'), a.w, a.h, 50); fitStage($('#cmp-stage-b'), b.w, b.h, 50);
   $('#cmp-phases').innerHTML = PHASES.map((p, i) => `<button data-p="${i}">${PHASE_LABEL[p]}</button>`).join('');
+  // 動画の左上に、どのクラブで打ったかを出す
+  for (const [k, r] of [['a', a], ['b', b]]) $(`#cmp-lbl-${k}`).innerHTML = `${k.toUpperCase()}<span class="club">${esc(clubLabel(r))}</span>`;
   renderCompareTable();
   try { await Promise.all([waitMeta(va), waitMeta(vb)]); } catch (e) { toast(e.message); }
   await cmpGoto(0);
@@ -2114,8 +2138,9 @@ function alignToA(pb) {
 function renderCompareTable() {
   const rows = compareRows(C.a, C.b, C.phase); const ta = tempo(C.a), tb = tempo(C.b);
   const tr = (t, x, y) => `<tr><td>${esc(t)}</td><td>${esc(x)}</td><td>${esc(y)}</td></tr>`;
-  $('#cmp-metrics').innerHTML = `<h3>テンポ</h3><table><thead><tr><th></th><th>A</th><th>B</th></tr></thead><tbody>`
-    + tr('バックスイング', ta ? F.sec(ta.back) : '—', tb ? F.sec(tb.back) : '—') + tr('ダウンスイング', ta ? F.sec(ta.down) : '—', tb ? F.sec(tb.down) : '—') + tr('テンポ比', ta ? `${ta.ratio.toFixed(1)}:1` : '—', tb ? `${tb.ratio.toFixed(1)}:1` : '—')
+  $('#cmp-metrics').innerHTML = (CLUBS[C.a.club] && CLUBS[C.b.club] && C.a.club !== C.b.club ? `<p class="adv caution">クラブが違う2本です（A：${esc(clubLabel(C.a))}、B：${esc(clubLabel(C.b))}）。同じクラブ同士で比べると違いが分かりやすくなります。</p>` : '')
+    + `<h3>テンポ</h3><table><thead><tr><th></th><th>A</th><th>B</th></tr></thead><tbody>`
+    + tr('クラブ', clubLabel(C.a), clubLabel(C.b)) + tr('バックスイング', ta ? F.sec(ta.back) : '—', tb ? F.sec(tb.back) : '—') + tr('ダウンスイング', ta ? F.sec(ta.down) : '—', tb ? F.sec(tb.down) : '—') + tr('テンポ比', ta ? `${ta.ratio.toFixed(1)}:1` : '—', tb ? `${tb.ratio.toFixed(1)}:1` : '—')
     + `</tbody></table><h3>局面ごとの数値</h3><div class="chips" style="padding:0 0 6px">${PHASES.map(p => `<button data-cph="${p}" class="${p === C.phase ? 'on' : ''}">${PHASE_LABEL[p]}</button>`).join('')}</div><table><thead><tr><th></th><th>A</th><th>B</th></tr></thead><tbody>${rows.map(r => tr(...r)).join('')}</tbody></table>`
     + `<p class="mute">A：${esc(C.a.title)}<br>B：${esc(C.b.title)}</p>` + (C.a.angle !== C.b.angle ? `<p class="adv caution">撮影方向が違う2本です。数値の比較は同じ方向で撮った動画同士で行ってください。</p>` : '');
 }

@@ -51,7 +51,9 @@ header .back{padding:0 12px}
 .rec-replay-tag{position:absolute;left:8px;top:8px;background:rgba(0,0,0,.6);border-radius:8px;padding:2px 10px;font-size:13px;font-weight:700;pointer-events:none}
 #v-record.replaying #rec-canvas,#v-record.replaying .rec-flip,#v-record.replaying #rec-live{display:none}
 .pair{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:4px}
-.pair .lbl{position:absolute;left:6px;top:6px;background:rgba(0,0,0,.55);border-radius:8px;padding:0 8px;font-size:13px;font-weight:700}
+.pair .lbl{position:absolute;left:6px;top:6px;right:6px;width:max-content;max-width:calc(100% - 12px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;background:rgba(0,0,0,.55);border-radius:8px;padding:0 8px;font-size:13px;font-weight:700}
+.pair .lbl .club{color:var(--flag);margin-left:4px}
+.clubtag{display:inline-block;background:#2b3d2f;color:var(--flag);border-radius:6px;padding:0 6px;margin-right:6px;font-size:12px;font-weight:700;vertical-align:1px}
 .bar{display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:8px 12px}
 .bar button{padding:0 10px}
 .chips{display:flex;gap:6px;overflow-x:auto;padding:6px 12px;scrollbar-width:none}
@@ -134,6 +136,7 @@ th:first-child,td:first-child{text-align:left}
   </header>
   <div class="pad">
     <div id="compare-hint" class="mute" style="display:none;margin-bottom:10px">比較する動画を2本選んでください。<button id="btn-compare-go" class="primary" disabled style="margin-left:8px">比較する</button></div>
+    <div class="chips" id="club-filter" style="display:none;padding:0 0 10px"></div>
     <div class="list" id="swing-list"></div>
     <div class="row" style="margin-top:18px"><button id="btn-export-all" class="grow">すべて書き出す</button><label class="filebtn grow" style="background:var(--panel);border:1px solid var(--line);border-radius:12px;min-height:44px;padding:0 14px">読み込む<input type="file" id="bundle-input"></label></div>
     <p class="mute" style="margin-top:6px">書き出したファイル（.swinglab）には動画・局面・線・骨格データが入っています。AirDropやiCloud DriveでパソコンやiPhoneに送り、同じURLのこのアプリの「読み込む」から開けます。</p>
@@ -191,6 +194,7 @@ th:first-child,td:first-child{text-align:left}
     <div id="imp-saverow" style="margin:8px 0"><button id="btn-save-photos" style="width:100%">動画を写真に保存（共有）</button></div>
     <div class="field"><label for="imp-title">タイトル</label><input type="text" id="imp-title"></div>
     <div class="field"><label>利き手</label><div class="seg" data-seg="hand"><button data-v="right" class="on">右打ち</button><button data-v="left">左打ち</button></div></div>
+    <div class="field swing-only"><label for="imp-club">クラブ（比較のときに表示・絞り込みに使います）</label><select id="imp-club"></select></div>
     <div class="field swing-only"><label>撮影方向</label><div class="seg" data-seg="angle"><button data-v="dtl" class="on">後方（飛球線後ろ）</button><button data-v="faceOn">正面</button></div></div>
     <div class="field swing-only"><label>解析の細かさ</label><div class="seg" data-seg="fps"><button data-v="30" class="on">標準（30コマ/秒）</button><button data-v="60">細かく（60コマ/秒）</button></div></div>
     <div class="field swing-only"><label>骨格検出モデル</label><div class="seg" data-seg="model"><button data-v="full" class="on">高精度</button><button data-v="lite">軽量・速い</button></div></div>
@@ -260,8 +264,8 @@ th:first-child,td:first-child{text-align:left}
 <section class="view" id="v-compare">
   <header><button class="back" data-back>‹ 一覧</button><h1>比較</h1><button id="cmp-swap">入替</button></header>
   <div class="pair">
-    <div class="stage" id="cmp-stage-a"><video id="cmp-va" playsinline muted preload="auto"></video><canvas id="cmp-ca"></canvas><span class="lbl">A</span></div>
-    <div class="stage" id="cmp-stage-b"><video id="cmp-vb" playsinline muted preload="auto"></video><canvas id="cmp-cb"></canvas><span class="lbl">B</span></div>
+    <div class="stage" id="cmp-stage-a"><video id="cmp-va" playsinline muted preload="auto"></video><canvas id="cmp-ca"></canvas><span class="lbl" id="cmp-lbl-a">A</span></div>
+    <div class="stage" id="cmp-stage-b"><video id="cmp-vb" playsinline muted preload="auto"></video><canvas id="cmp-cb"></canvas><span class="lbl" id="cmp-lbl-b">B</span></div>
   </div>
   <div class="bar">
     <button id="cmp-prev">◀︎</button>
@@ -279,6 +283,6 @@ th:first-child,td:first-child{text-align:left}
 <div class="toast" id="toast"></div>
 
 <!-- 更新のたびに v= を変えて、古い app.js がキャッシュから読まれないようにする -->
-<script type="module" src="app.js?v=20261130cut"></script>
+<script type="module" src="app.js?v=20261204club"></script>
 </body>
 </html>
