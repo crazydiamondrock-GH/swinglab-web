@@ -1096,7 +1096,7 @@ function finishRecording() {
 }
 
 // ----- 録画直後のリプレイと、スイング以外の切り落とし -----
-// 撮った動画をその場で繰り返し再生する。カメラは止めずにおき、「撮り直す」ですぐ次を撮れるようにする。
+// 撮った動画をその場で繰り返し再生する。カメラは止めずにおき、「撮り直す」／保存後の「● 次を撮影」で戻らずにすぐ次の録画待機に入れるようにする。
 // リプレイは保存される動画そのもの（左右反転しない実際の向き）を映す。
 // あわせて、骨格検出（軽量モデル・10コマ/秒）でアドレス〜フィニッシュを探し、その前後だけを残した動画を端末内で作る。
 // 写真への保存と解析には、切り出した動画を使う（「全部残す」にすれば元の動画のまま）。
@@ -1108,6 +1108,7 @@ function startReplay(file, opt) {
   $('#v-record').classList.add('replaying');
   $('#rec-replay-bar').hidden = false; $('#rec-replay-tag').hidden = false; $('#rec-trim').hidden = true;
   $('#btn-rec-save').textContent = '写真に保存（iCloud写真に同期）';
+  nextBtnState();
   setSeg('rkeep', Pref.get('recKeep', 'swing'));
   const v = $('#rec-replay'); v.hidden = false;
   const r = R.replay;
@@ -1287,12 +1288,25 @@ for (const id of ['#rtrim-start', '#rtrim-end']) {
 $('#btn-rec-save').onclick = async () => {
   const r = R.replay; if (!r || r.cutting || r.scanning) return;
   const f = currentReplayFile();
-  if (await saveToPhotos(f) && R.replay === r) { r.saved = true; saveBtnState(); }
+  if (await saveToPhotos(f) && R.replay === r) { r.saved = true; saveBtnState(); nextBtnState(); toast('保存しました。「● 次を撮影」ですぐ次を撮れます。', 3000); }
 };
-$('#btn-rec-retake').onclick = () => {
+// 「撮り直す」／保存後の「● 次を撮影」：リプレイを閉じ、戻らずにそのまま次の録画の待機に入る。
+// 始め方の設定どおり（構えたら＝アドレス待ち、タイマー＝カウント開始、すぐ＝即録画）に、撮影ボタンを押したのと同じ動きをする。
+$('#btn-rec-retake').onclick = async () => {
   endReplay(); R.state = 'idle'; recUI();
-  if (!R.stream) startCamera(); else { recInfo(); drawRecGuide(); }
+  const live = R.stream && R.stream.getVideoTracks().some(t => t.readyState === 'live');
+  if (live) { recInfo(); drawRecGuide(); $('#btn-rec-go').onclick(); return; }
+  // 共有シートの間などでカメラが止まっていたら、起動し直してから待機に入る
+  try { R.audio = R.audio || new (window.AudioContext || window.webkitAudioContext)(); R.audio.resume(); } catch (e) { R.audio = null; }
+  await startCamera();
+  if (R.stream && R.state === 'idle' && recShown()) $('#btn-rec-go').onclick();
 };
+// 保存したら、次の撮影を一番目立つボタンにする（保存前は「撮り直す」＝この動画は使わない、の意味）
+function nextBtnState() {
+  const saved = !!R.replay?.saved;
+  const n = $('#btn-rec-retake'); n.textContent = saved ? '● 次を撮影' : '撮り直す'; n.classList.toggle('primary', saved);
+  $('#btn-rec-use').classList.toggle('primary', !saved);
+}
 $('#btn-rec-use').onclick = async () => {
   const r = R.replay; if (!r) return;
   const b = $('#btn-rec-use'); b.disabled = true;
